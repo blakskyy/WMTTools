@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WMTTools
 // @namespace    https://3datc.com
-// @version      2026.12.22.3
+// @version      2026.12.22.4
 // @description  Add-ons for WMT Scheduler: next payday, your initials highlighted, Schedule View days-off helper, calendar export (.ics / .csv), and optional auto sign-in.
 // @author       3dATC|BLAksky
 // @match        https://wmtscheduler.faa.gov/*
@@ -706,7 +706,7 @@
             settings: [
                 { key: 'swingStartHour', label: 'Swing starts at or after hour', type: 'number', default: 11, min: 0, max: 23, step: 1,
                   help: 'Earlier shifts are days. MIDs use the Calendar export\'s "MID starts at or after hour".' },
-                { key: 'color', label: 'Border color', type: 'color', default: '#1b63c6' },
+                { key: 'color', label: 'Border color', type: 'color', default: '#000000' },
             ],
             run(ctx) {
                 const table = document.getElementById('ScheduledShifts');
@@ -742,16 +742,19 @@
                     if (!inGroup[i - 1]) row.classList.add('wmtt-shift-top');
                     if (!inGroup[i + 1]) row.classList.add('wmtt-shift-bottom');
                 });
-                table.classList.add('wmtt-shift-table');
 
-                // Collapsed borders, because WMT's default 2px gaps between cells would break up the line
-                const line = `3px solid ${ctx.settings.color} !important`;
+                // The table keeps its own look: each cell has a 1px border with 2px gaps between
+                // cells. The box is drawn on top by a layer in each cell that reaches 3px outward,
+                // over the cell's border and the gap, so the pieces join into one solid line.
+                const line = `3px solid ${ctx.settings.color}`;
                 addStyle(`
-                    table.wmtt-shift-table { border-collapse: collapse; }
-                    tr.wmtt-shift > td:first-child { border-left: ${line}; }
-                    tr.wmtt-shift > td:last-child { border-right: ${line}; }
-                    tr.wmtt-shift-top > td { border-top: ${line}; }
-                    tr.wmtt-shift-bottom > td { border-bottom: ${line}; }
+                    tr.wmtt-shift > td { position: relative; }
+                    tr.wmtt-shift > td::before { content: ""; position: absolute; top: -3px; right: -3px; bottom: -3px; left: -3px;
+                                                 pointer-events: none; }
+                    tr.wmtt-shift > td:first-child::before { border-left: ${line}; }
+                    tr.wmtt-shift > td:last-child::before { border-right: ${line}; }
+                    tr.wmtt-shift-top > td::before { border-top: ${line}; }
+                    tr.wmtt-shift-bottom > td::before { border-bottom: ${line}; }
                 `);
             },
         });
