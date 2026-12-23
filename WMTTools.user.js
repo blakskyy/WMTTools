@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WMTTools
 // @namespace    https://3datc.com
-// @version      2026.11.10.9
+// @version      2026.12.22
 // @description  Add-ons for WMT Scheduler: next payday, your initials highlighted, Schedule View days-off helper, calendar export (.ics / .csv), and optional auto sign-in.
 // @author       3dATC|BLAksky
 // @match        https://wmtscheduler.faa.gov/*
@@ -606,6 +606,7 @@
             id: 'worksheetInitials',
             name: 'Highlight my initials',
             description: 'Worksheet View: your initials in bold, and any row with them in color. ' +
+                         'On your RDO the whole RDO table is colored instead, with your initials in white. ' +
                          'Notes and OT reasons are skipped so words like "OT" don\'t match.',
             pages: [wmtPage('Views/WorksheetView')],
             settings: [
@@ -622,6 +623,9 @@
                 addStyle(`
                     .wmtt-me { font-weight: bold !important; ${textColor ? `color: ${textColor} !important;` : ''} }
                     tr.wmtt-me-row > td, tr.wmtt-me-row > th, .wmtt-me-solo { background-color: ${rowColor} !important; }
+                    /* My RDO: colors inverted, so the table stands out and my initials are easy to find in it */
+                    table.wmtt-my-rdo > tbody > tr > td { background-color: ${rowColor} !important; }
+                    table.wmtt-my-rdo .wmtt-me-solo { background-color: #fff !important; padding: 1px 5px; border-radius: 3px; }
                 `);
 
                 // Rows with several columns turn green. Single-cell lists (RDO,
@@ -637,6 +641,8 @@
                 dashboard.querySelectorAll('a, td, th, div, span').forEach(el => {
                     if (!el.children.length && bareInitials(el.textContent) === me) mark(el);
                 });
+                const rdo = document.getElementById('ControllersOnRDO');
+                if (rdo && rdo.querySelector('.wmtt-me')) rdo.classList.add('wmtt-my-rdo');
 
                 // Team Brief is one line of text: " - XY - YZ - XZ - "
                 const brief = document.querySelector('#TeamBrief td div');
@@ -648,6 +654,70 @@
                             : document.createTextNode(p)));
                     }
                 }
+            },
+        });
+    }
+
+    // ── Border around my shift (Worksheet View) ──────────────────────────────
+    {
+        const MID_END_HOUR = 5;   // 0000–0459 starts are MIDs too; the first day shifts start at 0500 or later
+
+        defineModule({
+            id: 'myShift',
+            name: 'Border around my shift',
+            description: 'Worksheet View: a solid border in Scheduled Shifts around everyone working the same shift as you ' +
+                         '(day, swing or MID). Nothing shows on your days off.',
+            pages: [wmtPage('Views/WorksheetView')],
+            settings: [
+                { key: 'swingStartHour', label: 'Swing starts at or after hour', type: 'number', default: 11, min: 0, max: 23, step: 1,
+                  help: 'Earlier shifts are days. MIDs use the Calendar export\'s "MID starts at or after hour".' },
+                { key: 'color', label: 'Border color', type: 'color', default: '#1b63c6' },
+            ],
+            run(ctx) {
+                const table = document.getElementById('ScheduledShifts');
+                if (!table || !ctx.initials) return;
+
+                const swingStart = ctx.settings.swingStartHour ?? 11;
+                const midStart = store.get(settingKey('calendarExport', 'midStartHour'), MID_START_HOUR) ?? MID_START_HOUR;
+                // "N1230" → 'swing'; null when there's no time in the text (the header row)
+                const shiftOf = text => {
+                    const m = text.match(/(\d{2})\d{2}/);
+                    if (!m) return null;
+                    const hour = Number(m[1]);
+                    if (hour >= midStart || hour < MID_END_HOUR) return 'mid';
+                    return hour >= swingStart ? 'swing' : 'day';
+                };
+                // Initials as the page shows them: "XY", "XY$" (OT), "(XY)", "(XY-OM)"
+                const hasMe = el => [...el.querySelectorAll('a')]
+                    .some(a => a.textContent.replace(/[\s\u00a0$()]/g, '').split('-')[0] === ctx.initials);
+
+                // My shift, from Scheduled Shifts, or from Detail when I'm listed there instead
+                const rows = [...table.rows];
+                const detail = [...document.querySelectorAll('#ControllersOnDetailShifts table tr')];
+                const mine = rows.find(hasMe);
+                const onDetail = !mine && detail.find(hasMe);
+                const myShift = mine ? shiftOf(textOf(mine.cells[0])) : onDetail ? shiftOf(textOf(onDetail.cells[1])) : null;
+                if (!myShift) return;
+
+                // One box around each unbroken run of rows on my shift (normally just one run)
+                const inGroup = rows.map(r => shiftOf(textOf(r.cells[0])) === myShift);
+                rows.forEach((row, i) => {
+                    if (!inGroup[i]) return;
+                    row.classList.add('wmtt-shift');
+                    if (!inGroup[i - 1]) row.classList.add('wmtt-shift-top');
+                    if (!inGroup[i + 1]) row.classList.add('wmtt-shift-bottom');
+                });
+                table.classList.add('wmtt-shift-table');
+
+                // Collapsed borders, because WMT's default 2px gaps between cells would break up the line
+                const line = `3px solid ${ctx.settings.color} !important`;
+                addStyle(`
+                    table.wmtt-shift-table { border-collapse: collapse; }
+                    tr.wmtt-shift > td:first-child { border-left: ${line}; }
+                    tr.wmtt-shift > td:last-child { border-right: ${line}; }
+                    tr.wmtt-shift-top > td { border-top: ${line}; }
+                    tr.wmtt-shift-bottom > td { border-bottom: ${line}; }
+                `);
             },
         });
     }
@@ -1177,9 +1247,13 @@
                     lines.push(`DTSTART;VALUE=DATE:${ymd(e.date)}`, `DTEND;VALUE=DATE:${ymd(next)}`, 'TRANSP:TRANSPARENT');
                 } else {
                     lines.push(`DTSTART:${icsLocal(e.start)}`, `DTEND:${icsLocal(e.end)}`, 'TRANSP:OPAQUE');
-                    if (S.reminderMinutes) {
+                    // OT shifts can have a reminder of their own, on top of the regular one
+                    // (a Set, so two reminders at the same time become one)
+                    const reminders = new Set([S.reminderMinutes, e.category === 'ot' ? Math.round(S.otReminderHours * 60) : 0]);
+                    for (const minutes of reminders) {
+                        if (!(minutes > 0)) continue;
                         lines.push('BEGIN:VALARM', 'ACTION:DISPLAY', `DESCRIPTION:${icsText(e.title)}`,
-                                   `TRIGGER:-PT${S.reminderMinutes}M`, 'END:VALARM');
+                                   `TRIGGER:-PT${minutes}M`, 'END:VALARM');
                     }
                 }
                 lines.push('END:VEVENT');
@@ -1283,6 +1357,9 @@
                   help: 'WMT lists a MID on the day it ends (Monday 2330 = in Sunday night).' },
                 { key: 'reminderMinutes', label: 'Reminder before shifts (minutes)', type: 'number', default: null, min: 0, step: 5,
                   placeholder: 'blank = no reminder' },
+                { key: 'otReminderHours', label: 'OT shift reminder (hours before)', type: 'number', default: 0, min: 0, step: 1,
+                  help: '0 = none. Only for OT shifts ($), in addition to the reminder above. In the .ics file only, ' +
+                        'and some apps (Google Calendar) use their own reminders instead when importing a file.' },
                 { key: 'calendarName', label: 'Calendar name', type: 'text', default: 'WMT Schedule' },
             ],
             run(ctx) {
