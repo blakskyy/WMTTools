@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WMTTools
 // @namespace    https://3datc.com
-// @version      2026.12.22.1
+// @version      2026.12.22.2
 // @description  Add-ons for WMT Scheduler: next payday, your initials highlighted, Schedule View days-off helper, calendar export (.ics / .csv), and optional auto sign-in.
 // @author       3dATC|BLAksky
 // @match        https://wmtscheduler.faa.gov/*
@@ -608,7 +608,7 @@
             description: 'Worksheet View: your initials in bold, and any row with them in color. ' +
                          'On your RDO the whole RDO table is colored instead, with your initials in white. ' +
                          'In the INI column of Requests, only that cell is colored. ' +
-                         'Notes and OT reasons are skipped so words like "OT" don\'t match.',
+                         'Notes are colored if your initials are anywhere in them. OT reasons are skipped.',
             pages: [wmtPage('Views/WorksheetView')],
             settings: [
                 { key: 'rowColor', label: 'Row color', type: 'color', default: '#d4edda' },
@@ -645,8 +645,25 @@
 
                 // Innermost elements whose whole text is your initials
                 dashboard.querySelectorAll('a, td, th, div, span').forEach(el => {
+                    if (el.closest('#ShiftNotesForDay')) return;   // free text, handled below
                     if (!el.children.length && bareInitials(el.textContent) === me) mark(el);
                 });
+
+                // Notes: my initials as a whole word anywhere in the text, e.g.
+                // "XY - OT List Exhausted" or "YZ working OT for XY."
+                const notes = document.getElementById('ShiftNotesForDay');
+                if (notes) {
+                    const word = new RegExp(`\\b(${escapeRe(me)})\\b`);
+                    const walker = document.createTreeWalker(notes, NodeFilter.SHOW_TEXT);
+                    const hits = [];
+                    while (walker.nextNode()) if (word.test(walker.currentNode.nodeValue)) hits.push(walker.currentNode);
+                    hits.forEach(node => {
+                        node.parentElement.closest('tr').classList.add('wmtt-me-row');
+                        // split() keeps the captured initials, so every second part is a match
+                        node.replaceWith(...node.nodeValue.split(word).map((part, i) =>
+                            i % 2 ? h('span', { class: 'wmtt-me' }, part) : part));
+                    });
+                }
                 const rdo = document.getElementById('ControllersOnRDO');
                 if (rdo && rdo.querySelector('.wmtt-me')) rdo.classList.add('wmtt-my-rdo');
 
