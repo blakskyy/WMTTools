@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WMTTools
 // @namespace    https://3datc.com
-// @version      2026.12.22
+// @version      2026.12.22.1
 // @description  Add-ons for WMT Scheduler: next payday, your initials highlighted, Schedule View days-off helper, calendar export (.ics / .csv), and optional auto sign-in.
 // @author       3dATC|BLAksky
 // @match        https://wmtscheduler.faa.gov/*
@@ -607,6 +607,7 @@
             name: 'Highlight my initials',
             description: 'Worksheet View: your initials in bold, and any row with them in color. ' +
                          'On your RDO the whole RDO table is colored instead, with your initials in white. ' +
+                         'In the INI column of Requests, only that cell is colored. ' +
                          'Notes and OT reasons are skipped so words like "OT" don\'t match.',
             pages: [wmtPage('Views/WorksheetView')],
             settings: [
@@ -630,10 +631,15 @@
 
                 // Rows with several columns turn green. Single-cell lists (RDO,
                 // Team Brief) hold everyone in one row, so only your entry does.
+                // Same for the INI column of the Requests tables: there you only
+                // processed someone else's request, so the row isn't about you.
                 const mark = el => {
                     el.classList.add('wmtt-me');
                     const row = el.closest('tr');
-                    if (row && row.cells.length > 1) row.classList.add('wmtt-me-row');
+                    const cell = el.closest('td, th');
+                    const heading = row && cell && textOf(row.closest('table').rows[0].cells[cell.cellIndex]);
+                    if (heading === 'INI') cell.classList.add('wmtt-me-solo');
+                    else if (row && row.cells.length > 1) row.classList.add('wmtt-me-row');
                     else el.classList.add('wmtt-me-solo');
                 };
 
