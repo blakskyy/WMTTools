@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WMTTools
 // @namespace    https://3datc.com
-// @version      2026.12.22.2
+// @version      2026.12.22.3
 // @description  Add-ons for WMT Scheduler: next payday, your initials highlighted, Schedule View days-off helper, calendar export (.ics / .csv), and optional auto sign-in.
 // @author       3dATC|BLAksky
 // @match        https://wmtscheduler.faa.gov/*
@@ -431,6 +431,18 @@
         pages: [wmtPage('Views/WorksheetView')],
         run() {
             addStyle('#WorksheetViewHeader > tbody > tr > td.noprint { display: none; }');
+        },
+    });
+
+    // ── Hide ? ────────────────────────────────────────────────────────────────
+    defineModule({
+        id: 'hideHelp',
+        name: 'Hide ?',
+        description: 'Every WMT page: hides the small help "?" icons. The Help menu isn\'t affected.',
+        pages: [hostPage(WMT_HOST)],
+        run() {
+            // Each one is <a href="javascript:helpwin=window.open(...)"><img src="/images/help.gif"></a>
+            addStyle('a[href*="helpwin" i], img[src*="help.gif" i] { display: none !important; }');
         },
     });
 
