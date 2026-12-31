@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WMTTools
 // @namespace    https://3datc.com
-// @version      2026.12.22.4
+// @version      2026.12.30
 // @description  Add-ons for WMT Scheduler: next payday, your initials highlighted, Schedule View days-off helper, calendar export (.ics / .csv), and optional auto sign-in.
 // @author       3dATC|BLAksky
 // @match        https://wmtscheduler.faa.gov/*
@@ -701,7 +701,7 @@
             id: 'myShift',
             name: 'Border around my shift',
             description: 'Worksheet View: a solid border in Scheduled Shifts around everyone working the same shift as you ' +
-                         '(day, swing or MID). Nothing shows on your days off.',
+                         '(day, swing or MID), and around your shift\'s column in the staffing counts at the top. Nothing shows on your days off.',
             pages: [wmtPage('Views/WorksheetView')],
             settings: [
                 { key: 'swingStartHour', label: 'Swing starts at or after hour', type: 'number', default: 11, min: 0, max: 23, step: 1,
@@ -734,27 +734,39 @@
                 const myShift = mine ? shiftOf(textOf(mine.cells[0])) : onDetail ? shiftOf(textOf(onDetail.cells[1])) : null;
                 if (!myShift) return;
 
-                // One box around each unbroken run of rows on my shift (normally just one run)
-                const inGroup = rows.map(r => shiftOf(textOf(r.cells[0])) === myShift);
-                rows.forEach((row, i) => {
-                    if (!inGroup[i]) return;
-                    row.classList.add('wmtt-shift');
-                    if (!inGroup[i - 1]) row.classList.add('wmtt-shift-top');
-                    if (!inGroup[i + 1]) row.classList.add('wmtt-shift-bottom');
-                });
+                // Draws one box around a block of cells, given as rows of cells
+                const drawBox = block => block.forEach((cells, r) => cells.forEach((cell, c) => {
+                    cell.classList.add('wmtt-box');
+                    if (r === 0) cell.classList.add('wmtt-box-top');
+                    if (r === block.length - 1) cell.classList.add('wmtt-box-bottom');
+                    if (c === 0) cell.classList.add('wmtt-box-left');
+                    if (c === cells.length - 1) cell.classList.add('wmtt-box-right');
+                }));
 
-                // The table keeps its own look: each cell has a 1px border with 2px gaps between
+                // Scheduled Shifts: each unbroken run of rows on my shift (normally just one run)
+                let run = [];
+                for (const row of [...rows, null]) {
+                    if (row && shiftOf(textOf(row.cells[0])) === myShift) run.push([...row.cells]);
+                    else if (run.length) { drawBox(run); run = []; }
+                }
+
+                // Staffing counts at the top (Day | Mid Day | Swing | Mid): my shift's column
+                const counts = document.getElementById('tblTopGuidelines');
+                const column = counts ? [...counts.rows[0].cells].findIndex(c => textOf(c).toLowerCase() === myShift) : -1;
+                if (column !== -1) drawBox([...counts.rows].map(r => [r.cells[column]]));
+
+                // The tables keep their own look: each cell has a 1px border with 2px gaps between
                 // cells. The box is drawn on top by a layer in each cell that reaches 3px outward,
                 // over the cell's border and the gap, so the pieces join into one solid line.
                 const line = `3px solid ${ctx.settings.color}`;
                 addStyle(`
-                    tr.wmtt-shift > td { position: relative; }
-                    tr.wmtt-shift > td::before { content: ""; position: absolute; top: -3px; right: -3px; bottom: -3px; left: -3px;
-                                                 pointer-events: none; }
-                    tr.wmtt-shift > td:first-child::before { border-left: ${line}; }
-                    tr.wmtt-shift > td:last-child::before { border-right: ${line}; }
-                    tr.wmtt-shift-top > td::before { border-top: ${line}; }
-                    tr.wmtt-shift-bottom > td::before { border-bottom: ${line}; }
+                    .wmtt-box { position: relative; }
+                    .wmtt-box::before { content: ""; position: absolute; top: -3px; right: -3px; bottom: -3px; left: -3px;
+                                        pointer-events: none; }
+                    .wmtt-box-top::before { border-top: ${line}; }
+                    .wmtt-box-right::before { border-right: ${line}; }
+                    .wmtt-box-bottom::before { border-bottom: ${line}; }
+                    .wmtt-box-left::before { border-left: ${line}; }
                 `);
             },
         });
