@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WMTTools
 // @namespace    https://3datc.com
-// @version      2026.12.31.3
+// @version      2026.12.31.4
 // @description  Add-ons for WMT Scheduler: next payday, your initials highlighted, Schedule View days-off helper, calendar export (.ics / .csv), and optional auto sign-in.
 // @author       3dATC|BLAksky
 // @match        https://wmtscheduler.faa.gov/*
@@ -99,6 +99,7 @@
     // store.get(settingKey('calendarExport', 'midStartHour'), MID_START_HOUR)
     const MOBILE_MAX_WIDTH = 900;   // Mobile layout: phone layouts apply at or below this screen width
     const MID_START_HOUR = 19;      // Calendar export: a shift starting at or after this hour is a MID
+    const MID_END_HOUR = 5;         // Not a setting: 0000-0459 starts are MIDs too; the first day shifts start at 0500 or later
     const dataKey = (moduleId, key) => `data.${moduleId}.${key}`;
 
     // ---- Modules -----------------------------------------------------------------
@@ -713,8 +714,6 @@
 
     // ── Border around my shift (Worksheet View) ──────────────────────────────
     {
-        const MID_END_HOUR = 5;   // 0000–0459 starts are MIDs too; the first day shifts start at 0500 or later
-
         defineModule({
             id: 'myShift',
             name: 'Border around my shift',
@@ -745,7 +744,7 @@
                     .some(a => a.textContent.replace(/[\s\u00a0$()]/g, '').split('-')[0] === ctx.initials);
 
                 // My shift, from Scheduled Shifts, or from Detail when I'm listed there instead
-                const rows = [...table.rows];
+                const rows = [...table.tBodies[0].rows];
                 const detail = [...document.querySelectorAll('#ControllersOnDetailShifts table tr')];
                 const mine = rows.find(hasMe);
                 const onDetail = !mine && detail.find(hasMe);
@@ -766,7 +765,7 @@
                     table.querySelectorAll('.wmtt-box').forEach(cell =>
                         cell.classList.remove('wmtt-box', 'wmtt-box-top', 'wmtt-box-right', 'wmtt-box-bottom', 'wmtt-box-left'));
                     let run = [];
-                    for (const row of [...table.rows, null]) {
+                    for (const row of [...table.tBodies[0].rows, null]) {
                         if (row && shiftOf(textOf(row.cells[0])) === myShift) run.push([...row.cells]);
                         else if (run.length) { drawBox(run); run = []; }
                     }
@@ -796,55 +795,58 @@
         });
     }
 
-    // ── Check As Published (Worksheet View) ──────────────────────────────────
+    // ── Check As Published and Get Mid Crew (Worksheet View) ─────────────────
+    // Both read another WMT schedule page in the background, so they share the helpers below.
     {
-        const PUBLISHED_PAGE = '/Views/ScheduleAsPublished';
+        const PUBLISHED = { path: '/Views/ScheduleAsPublished', name: 'As Published' };
+        const LIVE = { path: '/Views/ScheduleView', name: 'Schedule View' };
         const MONTHS = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august',
                         'september', 'october', 'november', 'december'];
 
         // ---- Getting the page, without leaving this one ----
-        async function request(path, options) {
+        async function request(page, path, options) {
             let res;
             try {
                 res = await fetch(new URL(path, location.origin).href, Object.assign({ credentials: 'same-origin' }, options));
             } catch (err) {   // no connection, or signed out (WMT sends you to the sign-in site, which blocks this)
-                throw new Error("couldn't reach the As Published page. Reload this page to make sure you're still signed in.");
+                throw new Error(`couldn't reach the ${page.name} page. Reload this page to make sure you're still signed in.`);
             }
-            if (!res.ok) throw new Error(`the As Published page answered with an error (${res.status}).`);
+            if (!res.ok) throw new Error(`the ${page.name} page answered with an error (${res.status}).`);
             const doc = new DOMParser().parseFromString(await res.text(), 'text/html');
             if (!doc.getElementById('formScheduleView')) {
-                throw new Error("couldn't read the As Published page. Reload this page to make sure you're still signed in.");
+                throw new Error(`couldn't read the ${page.name} page. Reload this page to make sure you're still signed in.`);
             }
             return doc;
         }
 
-        // The page has the same pay period / area form as WMT shows on screen. Always ask for what
-        // the worksheet is showing, so WMT's own selection never ends up on something else.
-        async function getPublished(payPeriod, area) {
+        // Both pages have the same pay period / area form as the worksheet. WMT remembers the selection for
+        // your whole sign-in, not per page, so always ask for what the worksheet is showing: anything else
+        // has to be put back afterwards (see getMidCrew).
+        async function getPage(page, payPeriod, area) {
             const field = (doc, name) => doc.querySelector(`#formScheduleView select[name="${name}"]`);
             const matches = doc => field(doc, 'PayPeriodId')?.value === payPeriod && field(doc, 'AreaId')?.value === area;
 
-            let doc = await request(PUBLISHED_PAGE);
+            let doc = await request(page, page.path);
             if (matches(doc)) return doc;
             for (const [name, value, what] of [['PayPeriodId', payPeriod, 'pay period'], ['AreaId', area, 'area']]) {
                 if (![...(field(doc, name)?.options || [])].some(o => o.value === value)) {
-                    throw new Error(`WMT has no published schedule to show for this ${what}.`);
+                    throw new Error(`WMT's ${page.name} page doesn't have this ${what}.`);
                 }
             }
             const form = doc.getElementById('formScheduleView');
-            doc = await request(form.getAttribute('action'), {
+            doc = await request(page, form.getAttribute('action'), {
                 method: 'POST',
                 body: new URLSearchParams({
                     PayPeriodId: payPeriod, AreaId: area,
                     __RequestVerificationToken: form.querySelector('[name="__RequestVerificationToken"]')?.value || '',
                 }),
             });
-            if (!matches(doc)) throw new Error('WMT returned a different pay period or area, so nothing was compared.');
+            if (!matches(doc)) throw new Error('WMT returned a different pay period or area, so it wasn\'t used.');
             return doc;
         }
 
         // ---- Reading it ----
-        // Where a published code puts someone in Scheduled Shifts. null = not there: day off, leave
+        // Where a schedule code puts someone in Scheduled Shifts. null = not there: day off, leave
         // ("A<0600>"), detail ("D0700", "@D0730"), or a code this doesn't know.
         //   "0600" CPC   "T0645" Dev   "C1430" Sup, as "(XY)"   "N2130OM" Sup, as "(XY-OM)"   "1500$" as "XY$"
         function placeOf(initials, code, isSup) {
@@ -859,11 +861,11 @@
             };
         }
 
-        // The whole published pay period, boiled down to what's needed (and small enough to save):
+        // The whole pay period, boiled down to what's needed (and small enough to save):
         //   dates:  ["12/27/2026", ...]            the 14 days
         //   people: [["XY", 3, ["0600", ...]]]     initials, group, and a code per day. The grid lists
         //                                          people in groups, with the dates repeated in between
-        //   counts: { swing: ["7", ...], ... }     published staffing per day
+        //   counts: { swing: ["7", ...], ... }     staffing per day
         function readSchedule(doc) {
             const rows = [...doc.querySelectorAll('#tblPayPeriodStatus tr')].filter(r => r.cells.length >= 15);
             const days = row => [...row.cells].slice(1, 15).map(textOf);
@@ -882,10 +884,10 @@
         }
 
         // One day of it. The date has to be there, year included, so a schedule for the wrong
-        // pay period can never be compared.
+        // pay period can never be used.
         function dayOf(schedule, date) {
             const i = schedule.dates.indexOf(date);
-            if (i === -1) throw new Error(`${date} isn't on the published schedule.`);
+            if (i === -1) throw new Error(`${date} isn't on the schedule WMT returned.`);
             return {
                 people: schedule.people.map(([initials, group, codes]) => ({ initials, group, code: codes[i] })),
                 counts: Object.fromEntries(Object.entries(schedule.counts).map(([name, perDay]) => [name, perDay[i]])),
@@ -921,6 +923,40 @@
         // Initials as the worksheet shows them: "XY", "XY$" (OT), "(XY)", "(XY-OM)"
         const bare = el => el.textContent.replace(/[\s\u00a0$^!()]/g, '').split('-')[0];
 
+        // Which groups of the grid are supervisors. It doesn't say, but it lists them as a group of their own:
+        // one that holds a supervisor known from the worksheet, or anyone with an OM code.
+        function supervisorGroups(people) {
+            const sups = new Set([...document.querySelectorAll('#tblSupRequests tr')].map(r => bare(r.cells[0])));
+            for (const a of document.querySelectorAll('#ScheduledShifts a')) {
+                if (a.closest('td').cellIndex === 1 && !a.textContent.includes('(')) sups.add(bare(a));
+            }
+            return new Set(people.filter(p => sups.has(p.initials) || /\dOM/.test(p.code)).map(p => p.group));
+        }
+
+        // A shift's place in the worksheet's order, in minutes: MIDs first ("M2130" = -150), then by time
+        function shiftOrder(shift) {
+            const m = shift.match(/(\d{2})(\d{2})/);
+            if (!m) return -Infinity;
+            const midStart = store.get(settingKey('calendarExport', 'midStartHour'), MID_START_HOUR) ?? MID_START_HOUR;
+            return Number(m[1]) * 60 + Number(m[2]) - (Number(m[1]) >= midStart ? 1440 : 0);
+        }
+        const isMidShift = shift => shiftOrder(shift) < MID_END_HOUR * 60;
+
+        // What the worksheet is showing: pay period and area from its form, and the day from its title
+        function selection() {
+            return ['PayPeriodId', 'AreaId'].map(name => {
+                const field = document.querySelector(`#formWorksheetViewFilterDropDown select[name="${name}"]`);
+                if (!field) throw new Error("couldn't tell which pay period and area this page is showing.");
+                return field.value;
+            });
+        }
+        function viewedDate() {
+            const m = textOf(document.getElementById('lblSelectedDate')).match(/([A-Za-z]+) (\d{1,2}), (\d{4})/);
+            const month = m ? MONTHS.indexOf(m[1].toLowerCase()) + 1 : 0;
+            if (!month) throw new Error("couldn't tell which day this page is showing.");
+            return `${String(month).padStart(2, '0')}/${m[2].padStart(2, '0')}/${m[3]}`;
+        }
+
         defineModule({
             id: 'checkPublished',
             name: 'Check As Published',
@@ -943,7 +979,9 @@
                     .wmtt-pub-bar { margin: 6px 0; text-align: right; }
                     .wmtt-pub-bar button { cursor: pointer; padding: 3px 10px; font: 12px Arial, sans-serif; }
                     .wmtt-pub-bar span { display: block; margin-top: 3px; font-size: 11px; color: #555; }
-                    .wmtt-pub-out { font-style: italic; text-decoration: line-through; color: #777; margin: 0 4px 0 2px; }
+                    .wmtt-pub-out { color: #777; margin: 0 4px 0 2px; white-space: nowrap; }
+                    .wmtt-pub-out s { font-style: italic; }
+                    .wmtt-pub-out b { color: #333; }   /* arrow */
                     .wmtt-pub-count { font-style: italic; color: #555; }
                 `);
                 const button = h('button', { type: 'button', onclick: () => (undo ? hide() : check(false)) }, 'Check As Published');
@@ -987,7 +1025,7 @@
                     const copy = saved.get(key);
                     if (copy && copy.dates.includes(viewedDate())) return copy;
 
-                    const doc = await getPublished(payPeriod, area);
+                    const doc = await getPage(PUBLISHED, payPeriod, area);
                     const schedule = readSchedule(doc);
                     // Save it only if it's complete, for the day on screen, and really published (it has a published date)
                     const isPublished = /\d/.test(textOf(doc.getElementById('lblPublishedDate')));
@@ -1006,43 +1044,18 @@
                     document.dispatchEvent(new Event('wmtt:shift-rows-changed'));
                 }
 
-                // What the worksheet is showing: pay period and area from its form, and the day from its title
-                function selection() {
-                    return ['PayPeriodId', 'AreaId'].map(name => {
-                        const field = document.querySelector(`#formWorksheetViewFilterDropDown select[name="${name}"]`);
-                        if (!field) throw new Error("couldn't tell which pay period and area this page is showing.");
-                        return field.value;
-                    });
-                }
-                function viewedDate() {
-                    const m = textOf(document.getElementById('lblSelectedDate')).match(/([A-Za-z]+) (\d{1,2}), (\d{4})/);
-                    const month = m ? MONTHS.indexOf(m[1].toLowerCase()) + 1 : 0;
-                    if (!month) throw new Error("couldn't tell which day this page is showing.");
-                    return `${String(month).padStart(2, '0')}/${m[2].padStart(2, '0')}/${m[3]}`;
-                }
-
                 // Adds people back to the shift they were published on; returns how many of each kind
                 function showShifts() {
-                    const rowOf = shift => [...table.rows].find(r => textOf(r.cells[0]) === shift);
+                    const rowOf = shift => [...table.tBodies[0].rows].find(r => textOf(r.cells[0]) === shift);
                     const now = new Map();   // initials -> where they are today
-                    const sups = new Set();
                     for (const a of document.querySelectorAll('#ControllersOnRDO a[href*="empid"]')) now.set(bare(a), 'RDO');
                     for (const row of document.querySelectorAll('#ControllersOnDetailShifts table tr')) {
                         const a = row.querySelector('a');
                         if (a) now.set(bare(a), `Detail ${textOf(row.cells[1])}`);
                     }
-                    for (const a of table.querySelectorAll('a')) {
-                        const cell = a.closest('td');
-                        now.set(bare(a), textOf(cell.parentElement.cells[0]));
-                        if (cell.cellIndex === 1 && !a.textContent.includes('(')) sups.add(bare(a));
-                    }
-                    for (const row of document.querySelectorAll('#tblSupRequests tr')) sups.add(bare(row.cells[0]));
+                    for (const a of table.querySelectorAll('a')) now.set(bare(a), textOf(a.closest('tr').cells[0]));
 
-                    // The published grid doesn't say who is a supervisor, but it lists them as a group of
-                    // their own: a group is the supervisors' if it holds a known one, or anyone with an OM code
-                    const supGroups = new Set(published.people
-                        .filter(p => sups.has(p.initials) || /\dOM/.test(p.code)).map(p => p.group));
-
+                    const supGroups = supervisorGroups(published.people);
                     const changed = { CPC: 0, DEV: 0, SUP: 0 };
                     for (const p of published.people) {
                         const place = placeOf(p.initials, p.code, supGroups.has(p.group));
@@ -1050,8 +1063,12 @@
                         const row = rowOf(place.shift) || addRow(place.shift);
                         const cell = row.cells[place.column];
                         const mark = h('span', { class: 'wmtt-pub-out',
-                            title: `${p.initials} was published on ${p.code}. Now: ${now.get(p.initials) || 'not on a shift'}` }, place.text);
+                            title: `${p.initials} was published on ${p.code}. Now: ${now.get(p.initials) || 'not on a shift'}` },
+                            h('s', {}, place.text));
                         (cell.querySelector('div') || cell).append(mark);
+                        // On another shift now: an arrow, right against the initials, points to its row
+                        const newRow = now.has(p.initials) && rowOf(now.get(p.initials));
+                        if (newRow) mark.append(h('b', {}, newRow.rowIndex < row.rowIndex ? '↑' : '↓'));
                         undo.push(() => mark.remove());
                         changed[place.kind]++;
                     }
@@ -1060,14 +1077,9 @@
 
                 // A published shift nobody has now: add its row where WMT would list it (MIDs first, then by time)
                 function addRow(shift) {
-                    const midStart = store.get(settingKey('calendarExport', 'midStartHour'), MID_START_HOUR) ?? MID_START_HOUR;
-                    const order = text => {
-                        const m = text.match(/(\d{2})(\d{2})/);
-                        return m ? Number(m[1]) * 60 + Number(m[2]) - (Number(m[1]) >= midStart ? 1440 : 0) : -Infinity;
-                    };
                     const row = h('tr', {}, [shift, '', '', ''].map(t => h('td', {}, h('div', { style: 'text-align:left;' }, t))));
-                    const next = [...table.rows].find(r => order(textOf(r.cells[0])) > order(shift));
-                    if (next) next.before(row); else table.rows[table.rows.length - 1].after(row);
+                    const next = [...table.tBodies[0].rows].find(r => shiftOrder(textOf(r.cells[0])) > shiftOrder(shift));
+                    if (next) next.before(row); else table.tBodies[0].append(row);
                     undo.push(() => row.remove());
                     return row;
                 }
@@ -1088,6 +1100,96 @@
                             undo.push(() => cells.forEach(c => (c.style.display = 'none')));
                         }
                     });
+                }
+            },
+        });
+
+        // Everyone on the MID in the night after `date`. WMT lists a MID on the day it ends, so
+        // that's the next day's MIDs, taken from the live schedule.
+        async function getMidCrew(date) {
+            const [payPeriod, area] = selection();
+            const [month, day, year] = date.split('/').map(Number);
+            const next = new Date(Date.UTC(year, month - 1, day + 1)).toISOString().replace(/^(\d+)-(\d+)-(\d+).*/, '$2/$3/$1');
+
+            let schedule = readSchedule(await getPage(LIVE, payPeriod, area));
+            if (!schedule.dates.includes(next)) {
+                // The last day of the pay period: the next day is in the next one
+                const options = [...document.querySelector('#formWorksheetViewFilterDropDown select[name="PayPeriodId"]').options];
+                const after = options[options.findIndex(o => o.value === payPeriod) + 1];
+                if (!after) throw new Error("tonight's MID is in the next pay period, which WMT doesn't have yet.");
+                try {
+                    schedule = readSchedule(await getPage(LIVE, after.value, area));
+                } finally {
+                    // Put WMT back on the pay period you're viewing, whatever happened
+                    await getPage(LIVE, payPeriod, area).catch(() => ui.notice(
+                        `Get Mid Crew: WMT may now be on pay period ${after.value}. Choose ${payPeriod} again at the top of the page.`, { kind: 'warn' }));
+                }
+            }
+
+            const { people } = dayOf(schedule, next);
+            const supGroups = supervisorGroups(people);
+            const crew = people
+                .map(p => Object.assign({ initials: p.initials, name: `${p.initials}: ${p.code}` }, placeOf(p.initials, p.code, supGroups.has(p.group))))
+                .filter(p => p.shift && isMidShift(p.shift));
+            // Same layout as the worksheet: a row per shift, in its order
+            const shifts = [...new Set(crew.map(p => p.shift))]
+                .sort((a, b) => shiftOrder(a) - shiftOrder(b) || b.localeCompare(a));   // N2130 before M2130, like WMT
+            return shifts.map(shift => ({ shift, people: crew.filter(p => p.shift === shift) }));
+        }
+
+        defineModule({
+            id: 'midCrew',
+            name: 'Get Mid Crew',
+            description: 'Worksheet View: a button at the bottom of Scheduled Shifts that lists who is coming in for the MID that night, ' +
+                         'without changing the date.',
+            pages: [wmtPage('Views/WorksheetView')],
+            run(ctx) {
+                const table = document.getElementById('ScheduledShifts');
+                if (!table) return;
+
+                addStyle(`
+                    .wmtt-mid-crew button { cursor: pointer; padding: 3px 10px; font: 12px Arial, sans-serif; }
+                    .wmtt-mid-bar { text-align: left; }
+                    .wmtt-mid-bar span { margin-left: 8px; font-size: 11px; color: #555; }
+                    .wmtt-mid-name { font-weight: bold; font-size: 11px; margin-right: 6px; }
+                `);
+                const button = h('button', { type: 'button', onclick: () => (rows.length ? hide() : show()) }, 'Get Mid Crew');
+                const status = h('span');
+                // A <tbody> of its own keeps these rows apart from WMT's, for the features that read or box them
+                const body = h('tbody', { class: 'wmtt-mid-crew' },
+                    h('tr', {}, h('td', { colSpan: 4, class: 'wmtt-mid-bar' }, button, status)));
+                table.append(body);
+                let rows = [];
+
+                async function show() {
+                    button.disabled = true;
+                    button.textContent = 'Getting…';
+                    status.textContent = '';
+                    try {
+                        const date = viewedDate();
+                        const night = `the night of ${date.slice(0, 5)}`;
+                        const shifts = await getMidCrew(date);
+                        // Colored like the rest of the page, if those features are on
+                        const favorites = store.get(settingKey('favorites', 'initials'), []).map(i => i.trim().toUpperCase());
+                        rows = shifts.map(({ shift, people }) => h('tr', { class: people.some(p => p.initials === ctx.initials) ? 'wmtt-me-row' : '' },
+                            [0, 1, 2, 3].map(column => h('td', { style: 'text-align:left' }, column === 0 ? shift
+                                : people.filter(p => p.column === column).map(p => h('span', { title: p.name,
+                                    class: `wmtt-mid-name${p.initials === ctx.initials ? ' wmtt-me' : favorites.includes(p.initials) ? ' wmtt-fav' : ''}` }, p.text))))));
+                        body.append(...rows);
+                        status.textContent = rows.length ? `Coming in ${night}` : `Nobody is scheduled for the MID on ${night}`;
+                    } catch (err) {
+                        ctx.notice(err.message, { kind: 'warn' });
+                    } finally {
+                        button.disabled = false;
+                        button.textContent = rows.length ? 'Hide Mid Crew' : 'Get Mid Crew';
+                    }
+                }
+
+                function hide() {
+                    rows.forEach(r => r.remove());
+                    rows = [];
+                    status.textContent = '';
+                    button.textContent = 'Get Mid Crew';
                 }
             },
         });
