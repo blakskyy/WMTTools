@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WMTTools
 // @namespace    https://3datc.com
-// @version      2026.12.31.4
+// @version      2026.12.31.5
 // @description  Add-ons for WMT Scheduler: next payday, your initials highlighted, Schedule View days-off helper, calendar export (.ics / .csv), and optional auto sign-in.
 // @author       3dATC|BLAksky
 // @match        https://wmtscheduler.faa.gov/*
@@ -1150,16 +1150,16 @@
                 addStyle(`
                     .wmtt-mid-crew button { cursor: pointer; padding: 3px 10px; font: 12px Arial, sans-serif; }
                     .wmtt-mid-bar { text-align: left; }
-                    .wmtt-mid-bar span { margin-left: 8px; font-size: 11px; color: #555; }
+                    .wmtt-mid-bar button { margin-right: 8px; }
+                    .wmtt-mid-bar span { font-size: 11px; color: #555; }
                     .wmtt-mid-name { font-weight: bold; font-size: 11px; margin-right: 6px; }
                 `);
-                const button = h('button', { type: 'button', onclick: () => (rows.length ? hide() : show()) }, 'Get Mid Crew');
+                const button = h('button', { type: 'button', onclick: show }, 'Get Mid Crew');
                 const status = h('span');
                 // A <tbody> of its own keeps these rows apart from WMT's, for the features that read or box them
                 const body = h('tbody', { class: 'wmtt-mid-crew' },
                     h('tr', {}, h('td', { colSpan: 4, class: 'wmtt-mid-bar' }, button, status)));
                 table.append(body);
-                let rows = [];
 
                 async function show() {
                     button.disabled = true;
@@ -1171,25 +1171,19 @@
                         const shifts = await getMidCrew(date);
                         // Colored like the rest of the page, if those features are on
                         const favorites = store.get(settingKey('favorites', 'initials'), []).map(i => i.trim().toUpperCase());
-                        rows = shifts.map(({ shift, people }) => h('tr', { class: people.some(p => p.initials === ctx.initials) ? 'wmtt-me-row' : '' },
+                        const rows = shifts.map(({ shift, people }) => h('tr', { class: people.some(p => p.initials === ctx.initials) ? 'wmtt-me-row' : '' },
                             [0, 1, 2, 3].map(column => h('td', { style: 'text-align:left' }, column === 0 ? shift
                                 : people.filter(p => p.column === column).map(p => h('span', { title: p.name,
                                     class: `wmtt-mid-name${p.initials === ctx.initials ? ' wmtt-me' : favorites.includes(p.initials) ? ' wmtt-fav' : ''}` }, p.text))))));
                         body.append(...rows);
                         status.textContent = rows.length ? `Coming in ${night}` : `Nobody is scheduled for the MID on ${night}`;
+                        if (rows.length) button.remove();   // done; it's back when the page is opened again
                     } catch (err) {
                         ctx.notice(err.message, { kind: 'warn' });
                     } finally {
                         button.disabled = false;
-                        button.textContent = rows.length ? 'Hide Mid Crew' : 'Get Mid Crew';
+                        button.textContent = 'Get Mid Crew';
                     }
-                }
-
-                function hide() {
-                    rows.forEach(r => r.remove());
-                    rows = [];
-                    status.textContent = '';
-                    button.textContent = 'Get Mid Crew';
                 }
             },
         });
