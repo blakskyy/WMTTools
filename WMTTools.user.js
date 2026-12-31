@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WMTTools
 // @namespace    https://3datc.com
-// @version      2026.12.31.5
+// @version      2026.12.31.6
 // @description  Add-ons for WMT Scheduler: next payday, your initials highlighted, Schedule View days-off helper, calendar export (.ics / .csv), and optional auto sign-in.
 // @author       3dATC|BLAksky
 // @match        https://wmtscheduler.faa.gov/*
@@ -99,6 +99,7 @@
     // store.get(settingKey('calendarExport', 'midStartHour'), MID_START_HOUR)
     const MOBILE_MAX_WIDTH = 900;   // Mobile layout: phone layouts apply at or below this screen width
     const MID_START_HOUR = 19;      // Calendar export: a shift starting at or after this hour is a MID
+    const SWING_START_HOUR = 11;    // Border around my shift: a shift starting at or after this hour is a swing
     const MID_END_HOUR = 5;         // Not a setting: 0000-0459 starts are MIDs too; the first day shifts start at 0500 or later
     const dataKey = (moduleId, key) => `data.${moduleId}.${key}`;
 
@@ -721,24 +722,14 @@
                          '(day, swing or MID), and around your shift\'s column in the staffing counts at the top. Nothing shows on your days off.',
             pages: [wmtPage('Views/WorksheetView')],
             settings: [
-                { key: 'swingStartHour', label: 'Swing starts at or after hour', type: 'number', default: 11, min: 0, max: 23, step: 1,
-                  help: 'Earlier shifts are days. MIDs use the Calendar export\'s "MID starts at or after hour".' },
+                { key: 'swingStartHour', label: 'Swing starts at or after hour', type: 'number', default: SWING_START_HOUR, min: 0, max: 23, step: 1,
+                  help: 'Earlier shifts are days. MIDs use the Calendar export\'s "MID starts at or after hour". The Shift timeline uses this too.' },
                 { key: 'color', label: 'Border color', type: 'color', default: '#000000' },
             ],
             run(ctx) {
                 const table = document.getElementById('ScheduledShifts');
                 if (!table || !ctx.initials) return;
 
-                const swingStart = ctx.settings.swingStartHour ?? 11;
-                const midStart = store.get(settingKey('calendarExport', 'midStartHour'), MID_START_HOUR) ?? MID_START_HOUR;
-                // "N1230" → 'swing'; null when there's no time in the text (the header row)
-                const shiftOf = text => {
-                    const m = text.match(/(\d{2})\d{2}/);
-                    if (!m) return null;
-                    const hour = Number(m[1]);
-                    if (hour >= midStart || hour < MID_END_HOUR) return 'mid';
-                    return hour >= swingStart ? 'swing' : 'day';
-                };
                 // Initials as the page shows them: "XY", "XY$" (OT), "(XY)", "(XY-OM)"
                 const hasMe = el => [...el.querySelectorAll('a')]
                     .some(a => a.textContent.replace(/[\s\u00a0$()]/g, '').split('-')[0] === ctx.initials);
@@ -1189,6 +1180,284 @@
         });
     }
 
+    // ── Shift times (shared by Calendar export and Shift timeline) ───────────
+    // Only for a code missing from the legend: the letter picks the length in hours
+    const FALLBACK_HOURS = { '': 8, N: 9, S: 7, M: 10, X: 6 };
+    // Shift times copied from Views → Shift Legend (F Area, 11/09/2026). Opening
+    // the Shift Legend page saves a fresh copy, so this list rarely matters.
+    const BUILT_IN_LEGEND = `
+        2330=2330-0730 X0530=0530-1130 N0800=0800-1700 N0900=0900-1800 0000=0000-0800 0600=0600-1400
+        0700=0700-1500 0800=0800-1600 1330=1330-2130 1500=1500-2300 1600=1600-0000 0630=0630-1430
+        0615=0615-1415 1430=1430-2230 S0700=0700-1400 S0800=0800-1500 N1100=1100-2000 1200=1200-2000
+        N1300=1300-2200 N1400=1400-2300 N1500=1500-0000 2230=2230-0630 0645=0645-1445 N1200=1200-2100
+        S0745=0745-1445 N1230=1230-2130 1300=1300-2100 1000=1000-1800 S0715=0715-1415 S0730=0730-1430
+        N1330=1330-2230 S0900=0900-1600 S0000=0000-0700 0900=0900-1700 S1300=1300-2000 2200=2200-0600
+        1130=1130-1930 1230=1230-2030 1100=1100-1900 M2130=2130-0730 0730=0730-1530 M1100=1100-2100
+        S1200=1200-1900 M0900=0900-1900 M1200=1200-2200 M2100=2100-0700 M1300=1300-2300 M1000=1000-2000
+        N1000=1000-1900 M2230=2230-0830 M0000=0000-1000 N0600=0600-1500 N0630=0630-1530 N0730=0730-1630
+        M0700=0700-1500 N0700=0700-1600 M0600=0600-1600 N2130=2130-0630 S0615=0615-1315 2130=2130-0530
+        0530=0530-1330 S0530=0530-1230 N1130=1130-2030 M1930=1930-0530 N1930=1930-0430 0830=0830-1630
+        S0830=0830-1530 1400=1400-2200 1030=1030-1830 M1400=1400-0000 0930=0930-1730
+    `;
+    const BUILT_IN_REMARKS = {
+        '0000': 'No Flex', '0800': 'No Flex', '1600': 'No Flex', N1400: 'No Flex', M1400: 'NO FLEX', '2200': 'OS MID ONLY',
+    };
+    const OLD_LEGEND_KEY = 'wmtCalendarExport.legend';   // where the stand-alone script kept it
+    const LEGEND_DATA = dataKey('calendarExport', 'legend');   // saved from the Shift Legend page by Calendar export
+
+    // "N1230" → 'swing', "0700" → 'day', "M2130" → 'mid'; null when there's no time in the text
+    function shiftOf(text) {
+        const m = text.match(/(\d{2})\d{2}/);
+        if (!m) return null;
+        const hour = Number(m[1]);
+        const midStart = store.get(settingKey('calendarExport', 'midStartHour'), MID_START_HOUR) ?? MID_START_HOUR;
+        const swingStart = store.get(settingKey('myShift', 'swingStartHour'), SWING_START_HOUR) ?? SWING_START_HOUR;
+        if (hour >= midStart || hour < MID_END_HOUR) return 'mid';
+        return hour >= swingStart ? 'swing' : 'day';
+    }
+
+    const pad = n => String(n).padStart(2, '0');
+    const toMinutes = t => { const d = t.replace(':', ''); return +d.slice(0, 2) * 60 + +d.slice(2, 4); };
+
+    function parseLegendText(text) {
+        const shifts = {};
+        for (const item of text.trim().split(/\s+/)) {
+            const m = item.match(/^(.+)=(\d{4})-(\d{4})$/);
+            if (m) shifts[m[1]] = [toMinutes(m[2]), toMinutes(m[3])];
+        }
+        return shifts;
+    }
+
+    function loadLegend() {
+        const legend = { shifts: parseLegendText(BUILT_IN_LEGEND), source: 'built-in list (11/09/2026)' };
+        for (const [code, remark] of Object.entries(BUILT_IN_REMARKS)) {
+            if (legend.shifts[code]) legend.shifts[code][2] = remark;
+        }
+        let saved = store.get(LEGEND_DATA, null);
+        if (!saved) {   // one-time move from the old stand-alone script
+            try { saved = JSON.parse(localStorage.getItem(OLD_LEGEND_KEY) || 'null'); } catch (e) { /* ignore */ }
+            if (saved) store.set(LEGEND_DATA, saved);
+        }
+        if (saved && saved.shifts) {
+            Object.assign(legend.shifts, saved.shifts);   // each entry: [start, end, remark]
+            legend.source = `your Shift Legend page, saved ${new Date(saved.savedAt).toLocaleDateString()}`;
+        }
+        return legend;
+    }
+
+    // "6" → "0600", "N7" → "N0700", "730" → "0730"
+    function normalizeShorthand(code) {
+        const m = code.match(/^([NSMX]?)(\d{1,4})$/);
+        if (!m) return code;
+        return m[1] + (m[2].length <= 2 ? pad(m[2]) + '00' : m[2].padStart(4, '0'));
+    }
+
+    function shiftTimes(code, legend) {
+        const fromLegend = legend.shifts[code] || legend.shifts[normalizeShorthand(code)];
+        if (fromLegend) {
+            const [start, end, remark = ''] = fromLegend;
+            return { start, length: end > start ? end - start : end + 1440 - start, fromLegend: true, remark };
+        }
+        const m = normalizeShorthand(code).match(/^([NSMX]?)(\d{2})(\d{2})$/);
+        if (!m) return null;
+        return { start: +m[2] * 60 + +m[3], length: (FALLBACK_HOURS[m[1]] ?? FALLBACK_HOURS['']) * 60, fromLegend: false };
+    }
+
+    // ── Shift timeline (Worksheet View) ───────────────────────────────────────
+    defineModule({
+        id: 'shiftTimeline',
+        name: 'Shift timeline',
+        description: 'Worksheet View: a chart at the bottom of the page with everyone in Scheduled Shifts as a bar from start to end, ' +
+                     'with approved partial leave marked, and how many CPCs are on shift each hour. Developmentals have a chart of their own.',
+        pages: [wmtPage('Views/WorksheetView')],
+        run(ctx) {
+            const table = document.getElementById('ScheduledShifts');
+            if (!table) return;
+            const DAY = 1440;
+            const KINDS = [null, 'SUP', 'CPC', 'DEV'];   // by column of Scheduled Shifts
+            const bare = text => text.replace(/[\s\u00a0$^!()]/g, '').split('-')[0];
+            const clock = min => { const m = ((min % DAY) + DAY) % DAY; return pad(Math.floor(m / 60)) + pad(m % 60); };
+            const hoursText = min => `${Math.round(min / 6) / 10} h`;
+
+            // ---- Who works when, in minutes from midnight of the day shown ----
+            // A MID is listed on the day it ends, so it starts the evening before (a negative time)
+            const legend = loadLegend();
+            const midStart = store.get(settingKey('calendarExport', 'midStartHour'), MID_START_HOUR) ?? MID_START_HOUR;
+            const people = [];
+            for (const row of [...table.tBodies[0].rows].slice(1)) {
+                const shift = textOf(row.cells[0]);
+                const t = shiftTimes(shift, legend);
+                if (!t) continue;
+                const start = t.start - (t.start >= midStart * 60 ? DAY : 0);
+                [...row.cells].slice(1).forEach((cell, i) => cell.querySelectorAll('a').forEach(a => {
+                    people.push({ text: textOf(a), initials: bare(a.textContent), kind: KINDS[i + 1], crew: shiftOf(shift), shift, start, end: start + t.length, off: [], extra: [] });
+                }));
+            }
+            if (!people.length) return;
+
+            // ---- Approved requests with times: "LV 11:30 15:30" takes hours away, "XTE" / "CTE" adds some ----
+            for (const row of document.querySelectorAll('#tblShiftChange tr, #tblXTECTE tr, #tblSupRequests tr')) {
+                const [who, type, from, to, , status] = [...row.cells].map(textOf);
+                const isTime = x => /^\d{2}:\d{2}$/.test(x);
+                if (!/^approved/i.test(status) || !isTime(from) || !isTime(to) || !['LV', 'XTE', 'CTE'].includes(type)) continue;
+                for (const p of people.filter(x => x.initials === bare(who))) {
+                    const length = (toMinutes(to) - toMinutes(from) + DAY) % DAY;
+                    // The request has no date: take the day that puts it on (or nearest to) the shift
+                    const gap = a => Math.max(p.start - (a + length), a - p.end, 0) * DAY - Math.max(0, Math.min(p.end, a + length) - Math.max(p.start, a));
+                    const a = [-DAY, 0, DAY].map(k => toMinutes(from) + k).sort((x, y) => gap(x) - gap(y))[0];
+                    if (type === 'LV') {
+                        const span = [Math.max(a, p.start), Math.min(a + length, p.end)];
+                        if (span[1] > span[0]) p.off.push(span);
+                    } else {
+                        p.extra.push([a, a + length, type]);
+                    }
+                }
+            }
+            // Leave asked for in pieces becomes one stretch
+            for (const p of people) {
+                p.off.sort((x, y) => x[0] - y[0]);
+                p.off = p.off.reduce((all, [a, b]) => {
+                    const last = all[all.length - 1];
+                    if (last && a <= last[1]) last[1] = Math.max(last[1], b); else all.push([a, b]);
+                    return all;
+                }, []);
+            }
+            people.sort((x, y) => x.start - y.start);   // same start: stays in WMT's order
+            const isHere = (p, m) => (m >= p.start && m < p.end && !p.off.some(([a, b]) => m >= a && m < b)) ||
+                                     p.extra.some(([a, b]) => m >= a && m < b);
+
+            // ---- Drawing ----
+            const spans = people.flatMap(p => [[p.start, p.end], ...p.extra]);
+            // Starts when the day shifts do: overnight there's only the MID, which would take up a third of the chart
+            const from = MID_END_HOUR * 60;
+            const to = Math.ceil(Math.max(...spans.map(x => x[1])) / 60) * 60;
+            const x = m => (m - from) / (to - from) * 100;
+            // A bar from a to b, cut off (with a square edge) if it began before the chart does
+            const at = (a, b) => `left:${x(Math.max(a, from))}%;width:${x(b) - x(Math.max(a, from))}%;${a < from ? 'border-top-left-radius:0;border-bottom-left-radius:0;' : ''}`;
+            const hours = [];
+            for (let m = from; m <= to; m += 60) hours.push(m);
+
+            addStyle(`
+                #wmtt-timeline { --mid: #4a3aa7; --day: #f2a600; --swing: #257de0; --sup: #00b894; --ink: #191919; --soft: #666; --line: #e6e6e6;
+                    max-width: 1200px; margin: 18px auto 24px; padding: 0 10px; box-sizing: border-box; color: var(--ink);
+                    font: 12px Arial, Helvetica, sans-serif; text-align: left; }
+                #wmtt-timeline div { font-size: inherit; color: inherit; }
+                #wmtt-timeline h3 { margin: 22px 0 6px; font-size: 14px; }
+                #wmtt-timeline h3:first-child { margin-top: 0; }
+                .wmtt-tl-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-bottom: 8px; color: var(--soft) !important; }
+                .wmtt-tl-legend i { display: inline-block; width: 14px; height: 10px; margin-right: 5px; border-radius: 2px; }
+                .wmtt-tl-row { display: grid; grid-template-columns: 44px 58px 1fr; align-items: center; height: 20px; }
+                .wmtt-tl-row.wmtt-tl-first { border-top: 1px solid var(--line); }
+                .wmtt-tl-row.wmtt-tl-crew { border-top: 2px solid #b0b0b0; }   /* mid | day | swing */
+                .wmtt-tl-shift { color: var(--soft) !important; }
+                .wmtt-tl-who { font-weight: bold; align-self: stretch; line-height: 20px; margin: 0 3px 0 -4px; padding-left: 4px; border-radius: 3px; }
+                .wmtt-tl-active .wmtt-tl-who { background: color-mix(in srgb, var(--color) 22%, #fff); }
+                .wmtt-tl-mine { background: ${store.get(settingKey('worksheetInitials', 'rowColor'), '#d4edda')}; }
+                .wmtt-tl-track { position: relative; height: 100%; }
+                .wmtt-tl-track > * { position: absolute; }
+                .wmtt-tl-hour { top: 0; bottom: 0; width: 1px; background: var(--line); }
+                .wmtt-tl-bar { top: 3px; height: 14px; border-radius: 4px; background: var(--color); }
+                .wmtt-tl-mid { --color: var(--mid); } .wmtt-tl-day { --color: var(--day); }
+                .wmtt-tl-swing { --color: var(--swing); } .wmtt-tl-sup { --color: var(--sup); }
+                .wmtt-tl-off { background: repeating-linear-gradient(135deg, #bdbdbd 0 2px, #f3f3f3 2px 6px) !important; }
+                .wmtt-tl-extra { opacity: .55; }
+                .wmtt-tl-axis { bottom: 2px; transform: translateX(-50%); font-size: 10px !important; color: var(--soft) !important; }
+                .wmtt-tl-count { top: 3px; min-width: 14px; transform: translateX(-50%); font-size: 11px !important; text-align: center; }
+                .wmtt-tl-now { top: 0; bottom: 0; width: 0; border-left: 1.5px dashed #444; z-index: 1; }
+                .wmtt-tl-tip { position: fixed; z-index: 100000; max-width: 240px; padding: 6px 9px; background: #222; color: #fff !important;
+                    border-radius: 4px; font-size: 12px !important; line-height: 1.45; white-space: pre-line; pointer-events: none; }
+                @media (max-width: 700px) {
+                    .wmtt-tl-row { grid-template-columns: 43px 52px 1fr; }
+                    .wmtt-tl-narrow { display: none; }
+                }
+            `);
+
+            // Now, when the page shows today
+            const now = new Date();
+            const isToday = textOf(document.getElementById('lblSelectedDate')).includes(
+                now.toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' }));
+            const minute = now.getHours() * 60 + now.getMinutes();
+            const nowLine = () => isToday && minute >= from && minute <= to && h('div', { class: 'wmtt-tl-now', style: `left:${x(minute)}%` });
+
+            const grid = () => hours.map(m => h('div', { class: 'wmtt-tl-hour', style: `left:${x(m)}%` }));
+            const row = (shift, who, cls, ...track) => h('div', { class: `wmtt-tl-row ${cls}` },
+                h('div', { class: 'wmtt-tl-shift' }, shift), h('div', { class: 'wmtt-tl-who' }, who), h('div', { class: 'wmtt-tl-track' }, ...track));
+
+            const favorites = store.get(settingKey('favorites', 'initials'), []).map(i => i.trim().toUpperCase());
+            const colorOf = p => (p.kind === 'SUP' ? 'sup' : p.crew);
+            const bars = group => group.map((p, i) => {
+                const isFirst = !i || group[i - 1].shift !== p.shift;
+                // The shift minus the leave, in pieces, with a small gap between touching ones
+                const pieces = [];
+                let start = p.start;
+                for (const [a, b] of [...p.off, [p.end, p.end]]) {
+                    if (a > start) pieces.push([start, a, '']);
+                    if (b > a) pieces.push([a, b, ' wmtt-tl-off']);
+                    start = b;
+                }
+                p.extra.forEach(([a, b]) => pieces.push([a, b, ' wmtt-tl-extra']));
+                const worked = p.end - p.start - p.off.reduce((n, [a, b]) => n + b - a, 0) + p.extra.reduce((n, [a, b]) => n + b - a, 0);
+                const role = p.kind === 'SUP' && /^\([^-]+\)$/.test(p.text) ? 'CIC' : p.kind;   // "(XY)"
+                const tip = [`${p.text} · ${role} · ${p.shift}`, `Shift ${clock(p.start)}–${clock(p.end)}`,
+                    ...p.off.map(([a, b]) => `Leave ${clock(a)}–${clock(b)} (${hoursText(b - a)})`),
+                    ...p.extra.map(([a, b, type]) => `${type} ${clock(a)}–${clock(b)} (${hoursText(b - a)})`),
+                    `Here for ${hoursText(worked)}`].join('\n');
+                const line = row(isFirst ? p.shift : '', h('span', { class: favorites.includes(p.initials) ? 'wmtt-fav' : '' }, p.text),
+                    (i && group[i - 1].crew !== p.crew ? 'wmtt-tl-crew ' : isFirst ? 'wmtt-tl-first ' : '') + (p.initials === ctx.initials ? 'wmtt-tl-mine' : ''),
+                    grid(), pieces.filter(([, b]) => b > from).map(([a, b, cls]) => h('div', { class: `wmtt-tl-bar wmtt-tl-${colorOf(p)}${cls}`,
+                        style: at(a, b) + (pieces.length > 1 ? 'box-shadow: 0 0 0 1px #fff;' : '') })), nowLine());
+                line.dataset.tip = tip;
+                line.classList.add(`wmtt-tl-${colorOf(p)}`);   // its color, for the initials when highlighted
+                return line;
+            });
+
+            const key = (label, cls) => h('span', {}, h('i', { class: cls, style: 'background:var(--color)' }), label);
+            const wide = m => (m / 60) % 3 === 0;   // every 3 hours always, the others only where there's room
+            const axis = () => row('', '', '', hours.map(m =>
+                h('div', { class: `wmtt-tl-axis${wide(m) ? '' : ' wmtt-tl-narrow'}`, style: `left:${x(m)}%` }, wide(m) ? clock(m) : clock(m).slice(0, 2))));
+            // Developmentals (trainees) don't count for staffing, so they're apart, on the same hours
+            const staff = people.filter(p => p.kind !== 'DEV'), devs = people.filter(p => p.kind === 'DEV');
+            const legendOf = group => h('div', { class: 'wmtt-tl-legend' },
+                [['mid', 'Mid'], ['day', 'Day'], ['swing', 'Swing'], ['sup', 'SUP / CIC']]
+                    .filter(([color]) => group.some(p => colorOf(p) === color)).map(([color, label]) => key(label, `wmtt-tl-${color}`)),
+                group.some(p => p.off.some(([, b]) => b > from)) && key('Leave', 'wmtt-tl-off'),
+                group.some(p => p.extra.length) && key('Extra time (XTE / CTE)', `wmtt-tl-${colorOf(group.find(p => p.extra.length))} wmtt-tl-extra`));
+            const chart = h('div', { id: 'wmtt-timeline' },
+                staff.length && [
+                    h('h3', {}, 'Shift timeline'),
+                    legendOf(staff),
+                    axis(), bars(staff),
+                    // Up to 2100: after that, tonight's MIDs (on tomorrow's worksheet) are here too
+                    row('CPCs', 'on shift', 'wmtt-tl-first', nowLine(), hours.filter(m => m <= 21 * 60).map(m =>
+                        h('div', { class: 'wmtt-tl-count', style: `left:${x(m)}%` }, String(staff.filter(p => p.kind === 'CPC' && isHere(p, m)).length)))),
+                ],
+                devs.length && [h('h3', {}, 'Developmental'), legendOf(devs), axis(), bars(devs)]);
+
+            // Details for a row, with its initials tinted: on hover, or on tap until the next tap or scroll
+            const tip = h('div', { class: 'wmtt-tl-tip', style: 'display:none' });
+            let active = null;
+            const showTip = e => {
+                const line = chart.contains(e.target) ? e.target.closest('[data-tip]') : null;
+                if (active !== line) {
+                    if (active) active.classList.remove('wmtt-tl-active');
+                    if (line) line.classList.add('wmtt-tl-active');
+                    active = line;
+                }
+                tip.style.display = line ? '' : 'none';
+                if (!line) return;
+                tip.textContent = line.dataset.tip;
+                tip.style.left = `${Math.max(6, Math.min(e.clientX + 12, innerWidth - tip.offsetWidth - 6))}px`;
+                tip.style.top = `${e.clientY + 16 + tip.offsetHeight > innerHeight ? e.clientY - tip.offsetHeight - 10 : e.clientY + 16}px`;
+            };
+            const hideTip = () => showTip({ target: document.body });
+            chart.addEventListener('pointermove', e => { if (e.pointerType !== 'touch') showTip(e); });
+            chart.addEventListener('pointerleave', e => { if (e.pointerType !== 'touch') hideTip(); });
+            document.addEventListener('click', e => { if (active || chart.contains(e.target)) showTip(e); });
+            document.addEventListener('scroll', () => { if (active) hideTip(); }, { passive: true });
+            document.body.append(chart, tip);   // after WMT's footer
+        },
+    });
+
     // ── Schedule View: my row and who's off with me ──────────────────────────
     defineModule({
         id: 'scheduleView',
@@ -1453,63 +1722,12 @@
         // Shift Legend remarks added to the calendar title, e.g. "XY 0800 (No Flex)"
         const TITLE_REMARKS = ['No Flex'];
         const ADMIN_SHIFT_HOURS = 8.5;   // WMT: "@ + shift = Administrative Shift 8.5 hours"
-        // Only for a code missing from the legend: the letter picks the length in hours
-        const FALLBACK_HOURS = { '': 8, N: 9, S: 7, M: 10, X: 6 };
-
-        // Shift times copied from Views → Shift Legend (F Area, 11/09/2026). Opening
-        // the Shift Legend page saves a fresh copy, so this list rarely matters.
-        const BUILT_IN_LEGEND = `
-            2330=2330-0730 X0530=0530-1130 N0800=0800-1700 N0900=0900-1800 0000=0000-0800 0600=0600-1400
-            0700=0700-1500 0800=0800-1600 1330=1330-2130 1500=1500-2300 1600=1600-0000 0630=0630-1430
-            0615=0615-1415 1430=1430-2230 S0700=0700-1400 S0800=0800-1500 N1100=1100-2000 1200=1200-2000
-            N1300=1300-2200 N1400=1400-2300 N1500=1500-0000 2230=2230-0630 0645=0645-1445 N1200=1200-2100
-            S0745=0745-1445 N1230=1230-2130 1300=1300-2100 1000=1000-1800 S0715=0715-1415 S0730=0730-1430
-            N1330=1330-2230 S0900=0900-1600 S0000=0000-0700 0900=0900-1700 S1300=1300-2000 2200=2200-0600
-            1130=1130-1930 1230=1230-2030 1100=1100-1900 M2130=2130-0730 0730=0730-1530 M1100=1100-2100
-            S1200=1200-1900 M0900=0900-1900 M1200=1200-2200 M2100=2100-0700 M1300=1300-2300 M1000=1000-2000
-            N1000=1000-1900 M2230=2230-0830 M0000=0000-1000 N0600=0600-1500 N0630=0630-1530 N0730=0730-1630
-            M0700=0700-1500 N0700=0700-1600 M0600=0600-1600 N2130=2130-0630 S0615=0615-1315 2130=2130-0530
-            0530=0530-1330 S0530=0530-1230 N1130=1130-2030 M1930=1930-0530 N1930=1930-0430 0830=0830-1630
-            S0830=0830-1530 1400=1400-2200 1030=1030-1830 M1400=1400-0000 0930=0930-1730
-        `;
-        const BUILT_IN_REMARKS = {
-            '0000': 'No Flex', '0800': 'No Flex', '1600': 'No Flex', N1400: 'No Flex', M1400: 'NO FLEX', '2200': 'OS MID ONLY',
-        };
-        const OLD_LEGEND_KEY = 'wmtCalendarExport.legend';   // where the stand-alone script kept it
 
         let S;   // this run's settings plus initials, set in run()
 
-        const pad = n => String(n).padStart(2, '0');
-        const toMinutes = t => { const d = t.replace(':', ''); return +d.slice(0, 2) * 60 + +d.slice(2, 4); };
         const titleWithMe = (...parts) => [S.initials, ...parts].filter(Boolean).join(' ');
 
-        // ---- Shift legend ----
-        function parseLegendText(text) {
-            const shifts = {};
-            for (const item of text.trim().split(/\s+/)) {
-                const m = item.match(/^(.+)=(\d{4})-(\d{4})$/);
-                if (m) shifts[m[1]] = [toMinutes(m[2]), toMinutes(m[3])];
-            }
-            return shifts;
-        }
-
-        function loadLegend(ctx) {
-            const legend = { shifts: parseLegendText(BUILT_IN_LEGEND), source: 'built-in list (11/09/2026)' };
-            for (const [code, remark] of Object.entries(BUILT_IN_REMARKS)) {
-                if (legend.shifts[code]) legend.shifts[code][2] = remark;
-            }
-            let saved = ctx.data.get('legend', null);
-            if (!saved) {   // one-time move from the old stand-alone script
-                try { saved = JSON.parse(localStorage.getItem(OLD_LEGEND_KEY) || 'null'); } catch (e) { /* ignore */ }
-                if (saved) ctx.data.set('legend', saved);
-            }
-            if (saved && saved.shifts) {
-                Object.assign(legend.shifts, saved.shifts);   // each entry: [start, end, remark]
-                legend.source = `your Shift Legend page, saved ${new Date(saved.savedAt).toLocaleDateString()}`;
-            }
-            return legend;
-        }
-
+        // ---- Shift legend page ----
         // On Views → Shift Legend: remember every shift's times
         function saveLegendFromPage(ctx) {
             const table = document.getElementById('tblShiftLegendAreaShifts');
@@ -1524,7 +1742,7 @@
             }
             const count = Object.keys(shifts).length;
             if (!count) return;
-            ctx.data.set('legend', { savedAt: Date.now(), shifts });
+            store.set(LEGEND_DATA, { savedAt: Date.now(), shifts });
             ctx.notice(`saved times for ${count} shifts. My Schedule exports will use them.`, { kind: 'success', timeout: 8 });
         }
 
@@ -1604,24 +1822,6 @@
             code = code.replace(/^<|>$/g, '');   // "D<0600>" → "0600"
             if (!code) return role ? { type: 'role-only', role } : { type: 'unknown' };
             return { type: 'shift', shift: code, role, pay };
-        }
-
-        // "6" → "0600", "N7" → "N0700", "730" → "0730"
-        function normalizeShorthand(code) {
-            const m = code.match(/^([NSMX]?)(\d{1,4})$/);
-            if (!m) return code;
-            return m[1] + (m[2].length <= 2 ? pad(m[2]) + '00' : m[2].padStart(4, '0'));
-        }
-
-        function shiftTimes(code, legend) {
-            const fromLegend = legend.shifts[code] || legend.shifts[normalizeShorthand(code)];
-            if (fromLegend) {
-                const [start, end, remark = ''] = fromLegend;
-                return { start, length: end > start ? end - start : end + 1440 - start, fromLegend: true, remark };
-            }
-            const m = normalizeShorthand(code).match(/^([NSMX]?)(\d{2})(\d{2})$/);
-            if (!m) return null;
-            return { start: +m[2] * 60 + +m[3], length: (FALLBACK_HOURS[m[1]] ?? FALLBACK_HOURS['']) * 60, fromLegend: false };
         }
 
         function buildEvent(date, rawText, legend) {
@@ -1835,7 +2035,7 @@
 
                 const table = findScheduleTable();
                 if (!table) throw new Error("couldn't find the schedule table. The WMT layout may have changed.");
-                const legend = loadLegend(ctx);
+                const legend = loadLegend();
                 const events = readSchedule(table, legend);
                 if (!events.length) throw new Error('found the schedule table, but no days in it could be read.');
                 renderPanel(table, events, legend);
