@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WMTTools
 // @namespace    https://3datc.com
-// @version      2026.12.31.6
+// @version      2026.12.31.7
 // @description  Add-ons for WMT Scheduler: next payday, your initials highlighted, Schedule View days-off helper, calendar export (.ics / .csv), and optional auto sign-in.
 // @author       3dATC|BLAksky
 // @match        https://wmtscheduler.faa.gov/*
@@ -1167,6 +1167,7 @@
                                 : people.filter(p => p.column === column).map(p => h('span', { title: p.name,
                                     class: `wmtt-mid-name${p.initials === ctx.initials ? ' wmtt-me' : favorites.includes(p.initials) ? ' wmtt-fav' : ''}` }, p.text))))));
                         body.append(...rows);
+                        if (rows.length) document.dispatchEvent(new CustomEvent('wmtt:mid-crew', { detail: shifts }));   // for the Shift timeline
                         status.textContent = rows.length ? `Coming in ${night}` : `Nobody is scheduled for the MID on ${night}`;
                         if (rows.length) button.remove();   // done; it's back when the page is opened again
                     } catch (err) {
@@ -1268,7 +1269,8 @@
         id: 'shiftTimeline',
         name: 'Shift timeline',
         description: 'Worksheet View: a chart at the bottom of the page with everyone in Scheduled Shifts as a bar from start to end, ' +
-                     'with approved partial leave marked, and how many CPCs are on shift each hour. Developmentals have a chart of their own.',
+                     'with approved partial leave marked, and how many CPCs are on shift each hour. Developmentals have a chart of their own. ' +
+                     'Get Mid Crew adds that night\'s MID, up to midnight.',
         pages: [wmtPage('Views/WorksheetView')],
         run(ctx) {
             const table = document.getElementById('ScheduledShifts');
@@ -1326,17 +1328,6 @@
             const isHere = (p, m) => (m >= p.start && m < p.end && !p.off.some(([a, b]) => m >= a && m < b)) ||
                                      p.extra.some(([a, b]) => m >= a && m < b);
 
-            // ---- Drawing ----
-            const spans = people.flatMap(p => [[p.start, p.end], ...p.extra]);
-            // Starts when the day shifts do: overnight there's only the MID, which would take up a third of the chart
-            const from = MID_END_HOUR * 60;
-            const to = Math.ceil(Math.max(...spans.map(x => x[1])) / 60) * 60;
-            const x = m => (m - from) / (to - from) * 100;
-            // A bar from a to b, cut off (with a square edge) if it began before the chart does
-            const at = (a, b) => `left:${x(Math.max(a, from))}%;width:${x(b) - x(Math.max(a, from))}%;${a < from ? 'border-top-left-radius:0;border-bottom-left-radius:0;' : ''}`;
-            const hours = [];
-            for (let m = from; m <= to; m += 60) hours.push(m);
-
             addStyle(`
                 #wmtt-timeline { --mid: #4a3aa7; --day: #f2a600; --swing: #257de0; --sup: #00b894; --ink: #191919; --soft: #666; --line: #e6e6e6;
                     max-width: 1200px; margin: 18px auto 24px; padding: 0 10px; box-sizing: border-box; color: var(--ink);
@@ -1372,66 +1363,84 @@
                 }
             `);
 
-            // Now, when the page shows today
-            const now = new Date();
-            const isToday = textOf(document.getElementById('lblSelectedDate')).includes(
-                now.toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' }));
-            const minute = now.getHours() * 60 + now.getMinutes();
-            const nowLine = () => isToday && minute >= from && minute <= to && h('div', { class: 'wmtt-tl-now', style: `left:${x(minute)}%` });
+            // ---- Drawing (again once Get Mid Crew has found who comes in that night) ----
+            const chart = h('div', { id: 'wmtt-timeline' });
+            function draw(tonight) {
+                // Starts when the day shifts do: overnight there's only the MID, which would take up a third of the chart
+                const from = MID_END_HOUR * 60;
+                const lastEnd = Math.ceil(Math.max(...people.flatMap(p => [p.end, ...p.extra.map(x => x[1])])) / 60) * 60;
+                const to = tonight.length ? Math.max(lastEnd, DAY) : lastEnd;   // tonight's MIDs: until midnight
+                const everyone = [...people, ...tonight].sort((x, y) => x.start - y.start);
+                const x = m => (m - from) / (to - from) * 100;
+                // A bar from a to b, cut off (with a square edge) where it goes past either end of the chart
+                const at = (a, b) => `left:${x(Math.max(a, from))}%;width:${x(Math.min(b, to)) - x(Math.max(a, from))}%;` +
+                    (a < from ? 'border-top-left-radius:0;border-bottom-left-radius:0;' : '') + (b > to ? 'border-top-right-radius:0;border-bottom-right-radius:0;' : '');
+                const hours = [];
+                for (let m = from; m <= to; m += 60) hours.push(m);
 
-            const grid = () => hours.map(m => h('div', { class: 'wmtt-tl-hour', style: `left:${x(m)}%` }));
-            const row = (shift, who, cls, ...track) => h('div', { class: `wmtt-tl-row ${cls}` },
-                h('div', { class: 'wmtt-tl-shift' }, shift), h('div', { class: 'wmtt-tl-who' }, who), h('div', { class: 'wmtt-tl-track' }, ...track));
+                // Now, when the page shows today
+                const now = new Date();
+                const isToday = textOf(document.getElementById('lblSelectedDate')).includes(
+                    now.toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' }));
+                const minute = now.getHours() * 60 + now.getMinutes();
+                const nowLine = () => isToday && minute >= from && minute <= to && h('div', { class: 'wmtt-tl-now', style: `left:${x(minute)}%` });
 
-            const favorites = store.get(settingKey('favorites', 'initials'), []).map(i => i.trim().toUpperCase());
-            const colorOf = p => (p.kind === 'SUP' ? 'sup' : p.crew);
-            const bars = group => group.map((p, i) => {
-                const isFirst = !i || group[i - 1].shift !== p.shift;
-                // The shift minus the leave, in pieces, with a small gap between touching ones
-                const pieces = [];
-                let start = p.start;
-                for (const [a, b] of [...p.off, [p.end, p.end]]) {
-                    if (a > start) pieces.push([start, a, '']);
-                    if (b > a) pieces.push([a, b, ' wmtt-tl-off']);
-                    start = b;
-                }
-                p.extra.forEach(([a, b]) => pieces.push([a, b, ' wmtt-tl-extra']));
-                const worked = p.end - p.start - p.off.reduce((n, [a, b]) => n + b - a, 0) + p.extra.reduce((n, [a, b]) => n + b - a, 0);
-                const role = p.kind === 'SUP' && /^\([^-]+\)$/.test(p.text) ? 'CIC' : p.kind;   // "(XY)"
-                const tip = [`${p.text} · ${role} · ${p.shift}`, `Shift ${clock(p.start)}–${clock(p.end)}`,
-                    ...p.off.map(([a, b]) => `Leave ${clock(a)}–${clock(b)} (${hoursText(b - a)})`),
-                    ...p.extra.map(([a, b, type]) => `${type} ${clock(a)}–${clock(b)} (${hoursText(b - a)})`),
-                    `Here for ${hoursText(worked)}`].join('\n');
-                const line = row(isFirst ? p.shift : '', h('span', { class: favorites.includes(p.initials) ? 'wmtt-fav' : '' }, p.text),
-                    (i && group[i - 1].crew !== p.crew ? 'wmtt-tl-crew ' : isFirst ? 'wmtt-tl-first ' : '') + (p.initials === ctx.initials ? 'wmtt-tl-mine' : ''),
-                    grid(), pieces.filter(([, b]) => b > from).map(([a, b, cls]) => h('div', { class: `wmtt-tl-bar wmtt-tl-${colorOf(p)}${cls}`,
-                        style: at(a, b) + (pieces.length > 1 ? 'box-shadow: 0 0 0 1px #fff;' : '') })), nowLine());
-                line.dataset.tip = tip;
-                line.classList.add(`wmtt-tl-${colorOf(p)}`);   // its color, for the initials when highlighted
-                return line;
-            });
+                const grid = () => hours.map(m => h('div', { class: 'wmtt-tl-hour', style: `left:${x(m)}%` }));
+                const row = (shift, who, cls, ...track) => h('div', { class: `wmtt-tl-row ${cls}` },
+                    h('div', { class: 'wmtt-tl-shift' }, shift), h('div', { class: 'wmtt-tl-who' }, who), h('div', { class: 'wmtt-tl-track' }, ...track));
 
-            const key = (label, cls) => h('span', {}, h('i', { class: cls, style: 'background:var(--color)' }), label);
-            const wide = m => (m / 60) % 3 === 0;   // every 3 hours always, the others only where there's room
-            const axis = () => row('', '', '', hours.map(m =>
-                h('div', { class: `wmtt-tl-axis${wide(m) ? '' : ' wmtt-tl-narrow'}`, style: `left:${x(m)}%` }, wide(m) ? clock(m) : clock(m).slice(0, 2))));
-            // Developmentals (trainees) don't count for staffing, so they're apart, on the same hours
-            const staff = people.filter(p => p.kind !== 'DEV'), devs = people.filter(p => p.kind === 'DEV');
-            const legendOf = group => h('div', { class: 'wmtt-tl-legend' },
-                [['mid', 'Mid'], ['day', 'Day'], ['swing', 'Swing'], ['sup', 'SUP / CIC']]
-                    .filter(([color]) => group.some(p => colorOf(p) === color)).map(([color, label]) => key(label, `wmtt-tl-${color}`)),
-                group.some(p => p.off.some(([, b]) => b > from)) && key('Leave', 'wmtt-tl-off'),
-                group.some(p => p.extra.length) && key('Extra time (XTE / CTE)', `wmtt-tl-${colorOf(group.find(p => p.extra.length))} wmtt-tl-extra`));
-            const chart = h('div', { id: 'wmtt-timeline' },
-                staff.length && [
-                    h('h3', {}, 'Shift timeline'),
-                    legendOf(staff),
-                    axis(), bars(staff),
-                    // Up to 2100: after that, tonight's MIDs (on tomorrow's worksheet) are here too
-                    row('CPCs', 'on shift', 'wmtt-tl-first', nowLine(), hours.filter(m => m <= 21 * 60).map(m =>
-                        h('div', { class: 'wmtt-tl-count', style: `left:${x(m)}%` }, String(staff.filter(p => p.kind === 'CPC' && isHere(p, m)).length)))),
-                ],
-                devs.length && [h('h3', {}, 'Developmental'), legendOf(devs), axis(), bars(devs)]);
+                const favorites = store.get(settingKey('favorites', 'initials'), []).map(i => i.trim().toUpperCase());
+                const colorOf = p => (p.kind === 'SUP' ? 'sup' : p.crew);
+                const bars = group => group.map((p, i) => {
+                    const isFirst = !i || group[i - 1].shift !== p.shift;
+                    // The shift minus the leave, in pieces, with a small gap between touching ones
+                    const pieces = [];
+                    let start = p.start;
+                    for (const [a, b] of [...p.off, [p.end, p.end]]) {
+                        if (a > start) pieces.push([start, a, '']);
+                        if (b > a) pieces.push([a, b, ' wmtt-tl-off']);
+                        start = b;
+                    }
+                    p.extra.forEach(([a, b]) => pieces.push([a, b, ' wmtt-tl-extra']));
+                    const worked = p.end - p.start - p.off.reduce((n, [a, b]) => n + b - a, 0) + p.extra.reduce((n, [a, b]) => n + b - a, 0);
+                    const role = p.kind === 'SUP' && /^\([^-]+\)$/.test(p.text) ? 'CIC' : p.kind;   // "(XY)"
+                    const tip = [`${p.text} · ${role} · ${p.shift}`, `Shift ${clock(p.start)}–${clock(p.end)}`,
+                        ...p.off.map(([a, b]) => `Leave ${clock(a)}–${clock(b)} (${hoursText(b - a)})`),
+                        ...p.extra.map(([a, b, type]) => `${type} ${clock(a)}–${clock(b)} (${hoursText(b - a)})`),
+                        p.isTonight ? 'Coming in that night (leave not checked)' : `Here for ${hoursText(worked)}`].join('\n');
+                    const line = row(isFirst ? p.shift : '', h('span', { class: favorites.includes(p.initials) ? 'wmtt-fav' : '' }, p.text),
+                        (i && group[i - 1].crew !== p.crew ? 'wmtt-tl-crew ' : isFirst ? 'wmtt-tl-first ' : '') + (p.initials === ctx.initials ? 'wmtt-tl-mine' : ''),
+                        grid(), pieces.filter(([, b]) => b > from).map(([a, b, cls]) => h('div', { class: `wmtt-tl-bar wmtt-tl-${colorOf(p)}${cls}`,
+                            style: at(a, b) + (pieces.length > 1 ? 'box-shadow: 0 0 0 1px #fff;' : '') })), nowLine());
+                    line.dataset.tip = tip;
+                    line.classList.add(`wmtt-tl-${colorOf(p)}`);   // its color, for the initials when highlighted
+                    return line;
+                });
+
+                const key = (label, cls) => h('span', {}, h('i', { class: cls, style: 'background:var(--color)' }), label);
+                const wide = m => (m / 60) % 3 === 0;   // every 3 hours always, the others only where there's room
+                const axis = () => row('', '', '', hours.map(m =>
+                    h('div', { class: `wmtt-tl-axis${wide(m) ? '' : ' wmtt-tl-narrow'}`, style: `left:${x(m)}%` }, wide(m) ? clock(m) : clock(m).slice(0, 2))));
+                // Developmentals (trainees) don't count for staffing, so they're apart, on the same hours
+                const staff = everyone.filter(p => p.kind !== 'DEV'), devs = everyone.filter(p => p.kind === 'DEV');
+                const legendOf = group => h('div', { class: 'wmtt-tl-legend' },
+                    [['mid', 'Mid'], ['day', 'Day'], ['swing', 'Swing'], ['sup', 'SUP / CIC']]
+                        .filter(([color]) => group.some(p => colorOf(p) === color)).map(([color, label]) => key(label, `wmtt-tl-${color}`)),
+                    group.some(p => p.off.some(([, b]) => b > from)) && key('Leave', 'wmtt-tl-off'),
+                    group.some(p => p.extra.length) && key('Extra time (XTE / CTE)', `wmtt-tl-${colorOf(group.find(p => p.extra.length))} wmtt-tl-extra`));
+                chart.replaceChildren(...[
+                    staff.length && [
+                        h('h3', {}, 'Shift timeline'),
+                        legendOf(staff),
+                        axis(), bars(staff),
+                        // Without tonight's MIDs (they're on tomorrow's worksheet) only up to 2100: after that they're here too
+                        row('CPCs', 'on shift', 'wmtt-tl-first', nowLine(), hours.filter(m => (tonight.length ? m < to : m <= 21 * 60)).map(m =>
+                            h('div', { class: 'wmtt-tl-count', style: `left:${x(m)}%` }, String(staff.filter(p => p.kind === 'CPC' && isHere(p, m)).length)))),
+                    ],
+                    devs.length && [h('h3', {}, 'Developmental'), legendOf(devs), axis(), bars(devs)],
+                ].flat(Infinity).filter(Boolean));
+            }
+            draw([]);
 
             // Details for a row, with its initials tinted: on hover, or on tap until the next tap or scroll
             const tip = h('div', { class: 'wmtt-tl-tip', style: 'display:none' });
@@ -1455,6 +1464,17 @@
             document.addEventListener('click', e => { if (active || chart.contains(e.target)) showTip(e); });
             document.addEventListener('scroll', () => { if (active) hideTip(); }, { passive: true });
             document.body.append(chart, tip);   // after WMT's footer
+
+            // Tonight's MIDs start this evening. One starting at midnight or later has nothing to show here.
+            document.addEventListener('wmtt:mid-crew', e => {
+                hideTip();
+                draw(e.detail.flatMap(({ shift, people: crew }) => {
+                    const t = shiftTimes(shift, legend);
+                    if (!t || t.start < midStart * 60) return [];
+                    return crew.map(p => ({ text: p.text, initials: p.initials, kind: KINDS[p.column], crew: 'mid', shift,
+                                            start: t.start, end: t.start + t.length, off: [], extra: [], isTonight: true }));
+                }));
+            });
         },
     });
 
