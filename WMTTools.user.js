@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WMTTools
 // @namespace    https://3datc.com
-// @version      2026.12.31.1
+// @version      2026.12.31.2
 // @description  Add-ons for WMT Scheduler: next payday, your initials highlighted, Schedule View days-off helper, calendar export (.ics / .csv), and optional auto sign-in.
 // @author       3dATC|BLAksky
 // @match        https://wmtscheduler.faa.gov/*
@@ -859,21 +859,63 @@
             };
         }
 
-        // One day of the published grid: everyone's code, and the staffing counts
-        function readDay(doc, date) {
+        // The whole published pay period, boiled down to what's needed (and small enough to save):
+        //   dates:  ["12/27/2026", ...]            the 14 days
+        //   people: [["XY", 3, ["0600", ...]]]     initials, group, and a code per day. The grid lists
+        //                                          people in groups, with the dates repeated in between
+        //   counts: { swing: ["7", ...], ... }     published staffing per day
+        function readSchedule(doc) {
             const rows = [...doc.querySelectorAll('#tblPayPeriodStatus tr')].filter(r => r.cells.length >= 15);
-            const column = rows.length ? [...rows[0].cells].findIndex(c => textOf(c).endsWith(date)) : -1;
-            if (column < 1) throw new Error(`${date} isn't on the published schedule.`);
+            const days = row => [...row.cells].slice(1, 15).map(textOf);
+            const dateOf = text => (text.match(/\d{2}\/\d{2}\/\d{4}$/) || [''])[0];
+            const dates = rows.length ? days(rows[0]).map(dateOf) : [];
             const people = [], counts = {};
-            let group = 0;   // the grid lists people in groups, with the dates repeated in between
+            let group = 0;
             for (const row of rows) {
-                const first = textOf(row.cells[0]), code = textOf(row.cells[column]);
+                const first = textOf(row.cells[0]), codes = days(row);
                 const count = first.toLowerCase().replace('-', ' ');
-                if (code.endsWith(date)) group++;
-                else if (/^\S+ - /.test(first)) people.push({ initials: first.split(' - ')[0], code, group });
-                else if (['day', 'mid day', 'swing', 'mid'].includes(count)) counts[count] ??= code || '0';
+                if (dateOf(codes[0])) group++;
+                else if (/^\S+ - /.test(first)) people.push([first.split(' - ')[0], group, codes]);
+                else if (['day', 'mid day', 'swing', 'mid'].includes(count)) counts[count] ??= codes.map(c => c || '0');
             }
-            return { people, counts };
+            return { dates, people, counts };
+        }
+
+        // One day of it. The date has to be there, year included, so a schedule for the wrong
+        // pay period can never be compared.
+        function dayOf(schedule, date) {
+            const i = schedule.dates.indexOf(date);
+            if (i === -1) throw new Error(`${date} isn't on the published schedule.`);
+            return {
+                people: schedule.people.map(([initials, group, codes]) => ({ initials, group, code: codes[i] })),
+                counts: Object.fromEntries(Object.entries(schedule.counts).map(([name, perDay]) => [name, perDay[i]])),
+            };
+        }
+
+        // ---- Saving it, so each pay period is downloaded only once ----
+        // A published schedule doesn't change. Kept: the previous pay period, the current one, and
+        // future ones. The previous one ended 1 to 14 days ago, so anything that ended before that goes.
+        const DAYS_KEPT_AFTER_END = 14;
+        const dayNumber = mdy => { const [m, d, y] = mdy.split('/').map(Number); return Date.UTC(y, m - 1, d) / 86400000; };
+
+        function savedSchedules(ctx) {
+            const now = new Date();
+            const today = (textOf(document.getElementById('lblMenuTodaysDateValue')).match(/\d{2}\/\d{2}\/\d{4}/) ||
+                           [`${now.getMonth() + 1}/${now.getDate()}/${now.getFullYear()}`])[0];
+            const isKept = schedule => dayNumber(today) - dayNumber(schedule.dates[13]) <= DAYS_KEPT_AFTER_END;
+
+            const all = ctx.settings.keep ? ctx.data.get('schedules', {}) : {};
+            const kept = Object.fromEntries(Object.entries(all).filter(([, schedule]) => isKept(schedule)));
+            // Clean up what's too old, or everything when saving is turned off
+            if (Object.keys(kept).length !== Object.keys(ctx.data.get('schedules', {})).length) ctx.data.set('schedules', kept);
+            return {
+                get: key => kept[key],
+                add(key, schedule) {
+                    if (!ctx.settings.keep || !isKept(schedule)) return;
+                    // Read again first: another tab may have saved one in the meantime
+                    ctx.data.set('schedules', Object.assign({}, ctx.data.get('schedules', {}), { [key]: schedule }));
+                },
+            };
         }
 
         // Initials as the worksheet shows them: "XY", "XY$" (OT), "(XY)", "(XY-OM)"
@@ -888,6 +930,9 @@
             settings: [
                 { key: 'auto', label: 'Check automatically', type: 'checkbox', default: false,
                   help: 'Compares every time Worksheet View opens, without clicking the button.' },
+                { key: 'keep', label: 'Save published schedules', type: 'checkbox', default: true,
+                  help: 'Downloads each pay period only once, by saving its initials and shift codes in this browser. ' +
+                        'Older than the previous pay period are deleted. Turning this off deletes them all.' },
             ],
             run(ctx) {
                 const table = document.getElementById('ScheduledShifts');
@@ -905,6 +950,7 @@
                 const status = h('span');
                 (counts || table)[counts ? 'after' : 'before'](h('div', { class: 'wmtt-pub-bar noprint' }, button, status));
 
+                const saved = savedSchedules(ctx);
                 let undo = null;      // list of functions that take the comparison off the page again
                 let published = null; // kept after the first check, so showing it again is instant
 
@@ -912,7 +958,7 @@
                     button.disabled = true;
                     button.textContent = 'Checking…';
                     try {
-                        published = published || readDay(await getPublished(...selection()), viewedDate());
+                        published = published || dayOf(await getSchedule(), viewedDate());
                         undo = [];
                         const changed = showShifts();
                         showCounts();
@@ -933,6 +979,24 @@
                 }
 
                 if (ctx.settings.auto) check(true);
+
+                // The published pay period on screen: the saved copy, or else from WMT
+                async function getSchedule() {
+                    const [payPeriod, area] = selection();
+                    const key = `${area}/${payPeriod}`;
+                    const copy = saved.get(key);
+                    if (copy && copy.dates.includes(viewedDate())) return copy;
+
+                    const doc = await getPublished(payPeriod, area);
+                    const schedule = readSchedule(doc);
+                    // Save it only if it's complete, for the day on screen, and really published (it has a published date)
+                    const isPublished = /\d/.test(textOf(doc.getElementById('lblPublishedDate')));
+                    if (isPublished && schedule.people.length && schedule.dates.length === 14 && schedule.dates.every(Boolean) &&
+                        schedule.dates.includes(viewedDate())) {
+                        saved.add(key, schedule);
+                    }
+                    return schedule;
+                }
 
                 function hide() {
                     undo.forEach(f => f());
