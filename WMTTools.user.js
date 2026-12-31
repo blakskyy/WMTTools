@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WMTTools
 // @namespace    https://3datc.com
-// @version      2026.12.31.2
+// @version      2026.12.31.3
 // @description  Add-ons for WMT Scheduler: next payday, your initials highlighted, Schedule View days-off helper, calendar export (.ics / .csv), and optional auto sign-in.
 // @author       3dATC|BLAksky
 // @match        https://wmtscheduler.faa.gov/*
@@ -925,7 +925,7 @@
             id: 'checkPublished',
             name: 'Check As Published',
             description: 'Worksheet View: a button under the staffing counts that compares the day you\'re viewing with the schedule as it was published. ' +
-                         'Published counts appear in parentheses, and anyone no longer on their published shift is added back there, crossed out.',
+                         'Published counts appear in parentheses where they differ, and anyone no longer on their published shift is added back there, crossed out.',
             pages: [wmtPage('Views/WorksheetView')],
             settings: [
                 { key: 'auto', label: 'Check automatically', type: 'checkbox', default: false,
@@ -1072,14 +1072,14 @@
                     return row;
                 }
 
-                // Published count in parentheses before the current one: "(8) 7"
+                // Published count in parentheses before the current one, if they differ: "(8) 7"
                 function showCounts() {
                     if (!counts || counts.rows.length < 3) return;
                     [...counts.rows[0].cells].forEach((heading, i) => {
                         const count = published.counts[textOf(heading).toLowerCase()];
                         const cells = [...counts.rows].map(r => r.cells[i]);
                         const hidden = cells[0].style.display === 'none';   // unused Mid Day
-                        if (count === undefined || (count === '0' && !textOf(cells[2]))) return;
+                        if (count === undefined || count === (textOf(cells[2]) || '0')) return;   // blank means 0
                         const span = h('span', { class: 'wmtt-pub-count', title: 'As published' }, `(${count}) `);
                         cells[2].prepend(span);
                         undo.push(() => span.remove());
