@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WMTTools
 // @namespace    https://3datc.com
-// @version      2026.12.30.3
+// @version      2026.12.31
 // @description  Add-ons for WMT Scheduler: next payday, your initials highlighted, Schedule View days-off helper, calendar export (.ics / .csv), and optional auto sign-in.
 // @author       3dATC|BLAksky
 // @match        https://wmtscheduler.faa.gov/*
@@ -852,7 +852,11 @@
             if (!m) return null;
             const [, role, shift, om, pay] = m;
             const label = om ? `(${initials}-OM)` : role === 'C' ? `(${initials})` : initials;
-            return { shift, column: om || role === 'C' || isSup ? 1 : role === 'T' ? 3 : 2, text: label + pay };
+            return {
+                shift, text: label + pay,
+                column: om || role === 'C' || isSup ? 1 : role === 'T' ? 3 : 2,
+                kind: om || isSup ? 'SUP' : role === 'T' ? 'DEV' : 'CPC',   // a CIC ("C1430") is listed under Sup, but is a CPC
+            };
         }
 
         // One day of the published grid: everyone's code, and the staffing counts
@@ -869,7 +873,7 @@
                 else if (/^\S+ - /.test(first)) people.push({ initials: first.split(' - ')[0], code, group });
                 else if (['day', 'mid day', 'swing', 'mid'].includes(count)) counts[count] ??= code || '0';
             }
-            return { people, counts, publishedOn: textOf(doc.getElementById('lblPublishedDate')) };
+            return { people, counts };
         }
 
         // Initials as the worksheet shows them: "XY", "XY$" (OT), "(XY)", "(XY-OM)"
@@ -909,8 +913,11 @@
                         const changed = showShifts();
                         showCounts();
                         document.dispatchEvent(new Event('wmtt:shift-rows-changed'));
-                        status.textContent = `Published ${published.publishedOn.replace(/:\d{2} /, ' ')} · ` +
-                            (changed ? `${changed} no longer on their published shift` : 'everyone is on their published shift');
+                        // "7 CPC and 1 DEV no longer on published shift"
+                        const parts = ['CPC', 'DEV', 'SUP'].filter(k => changed[k]).map(k => `${changed[k]} ${k}`);
+                        status.textContent = parts.length
+                            ? `${parts.join(', ').replace(/, ([^,]*)$/, ' and $1')} no longer on published shift`
+                            : 'Everyone is on their published shift';
                     } catch (err) {
                         ctx.notice(err.message, { kind: 'warn' });
                     } finally {
@@ -942,7 +949,7 @@
                     return `${String(month).padStart(2, '0')}/${m[2].padStart(2, '0')}/${m[3]}`;
                 }
 
-                // Adds people back to the shift they were published on; returns how many
+                // Adds people back to the shift they were published on; returns how many of each kind
                 function showShifts() {
                     const rowOf = shift => [...table.rows].find(r => textOf(r.cells[0]) === shift);
                     const now = new Map();   // initials -> where they are today
@@ -964,7 +971,7 @@
                     const supGroups = new Set(published.people
                         .filter(p => sups.has(p.initials) || /\dOM/.test(p.code)).map(p => p.group));
 
-                    let changed = 0;
+                    const changed = { CPC: 0, DEV: 0, SUP: 0 };
                     for (const p of published.people) {
                         const place = placeOf(p.initials, p.code, supGroups.has(p.group));
                         if (!place || now.get(p.initials) === place.shift) continue;
@@ -974,7 +981,7 @@
                             title: `${p.initials} was published on ${p.code}. Now: ${now.get(p.initials) || 'not on a shift'}` }, place.text);
                         (cell.querySelector('div') || cell).append(mark);
                         undo.push(() => mark.remove());
-                        changed++;
+                        changed[place.kind]++;
                     }
                     return changed;
                 }
