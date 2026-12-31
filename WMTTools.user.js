@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WMTTools
 // @namespace    https://3datc.com
-// @version      2026.12.30.2
+// @version      2026.12.30.3
 // @description  Add-ons for WMT Scheduler: next payday, your initials highlighted, Schedule View days-off helper, calendar export (.ics / .csv), and optional auto sign-in.
 // @author       3dATC|BLAksky
 // @match        https://wmtscheduler.faa.gov/*
@@ -762,11 +762,17 @@
                 }));
 
                 // Scheduled Shifts: each unbroken run of rows on my shift (normally just one run)
-                let run = [];
-                for (const row of [...rows, null]) {
-                    if (row && shiftOf(textOf(row.cells[0])) === myShift) run.push([...row.cells]);
-                    else if (run.length) { drawBox(run); run = []; }
-                }
+                const boxShifts = () => {
+                    table.querySelectorAll('.wmtt-box').forEach(cell =>
+                        cell.classList.remove('wmtt-box', 'wmtt-box-top', 'wmtt-box-right', 'wmtt-box-bottom', 'wmtt-box-left'));
+                    let run = [];
+                    for (const row of [...table.rows, null]) {
+                        if (row && shiftOf(textOf(row.cells[0])) === myShift) run.push([...row.cells]);
+                        else if (run.length) { drawBox(run); run = []; }
+                    }
+                };
+                boxShifts();
+                document.addEventListener('wmtt:shift-rows-changed', boxShifts);   // sent by Check As Published
 
                 // Staffing counts at the top (Day | Mid Day | Swing | Mid): my shift's column
                 const counts = document.getElementById('tblTopGuidelines');
@@ -786,6 +792,224 @@
                     .wmtt-box-bottom::before { border-bottom: ${line}; }
                     .wmtt-box-left::before { border-left: ${line}; }
                 `);
+            },
+        });
+    }
+
+    // ── Check As Published (Worksheet View) ──────────────────────────────────
+    {
+        const PUBLISHED_PAGE = '/Views/ScheduleAsPublished';
+        const MONTHS = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august',
+                        'september', 'october', 'november', 'december'];
+
+        // ---- Getting the page, without leaving this one ----
+        async function request(path, options) {
+            let res;
+            try {
+                res = await fetch(new URL(path, location.origin).href, Object.assign({ credentials: 'same-origin' }, options));
+            } catch (err) {   // no connection, or signed out (WMT sends you to the sign-in site, which blocks this)
+                throw new Error("couldn't reach the As Published page. Reload this page to make sure you're still signed in.");
+            }
+            if (!res.ok) throw new Error(`the As Published page answered with an error (${res.status}).`);
+            const doc = new DOMParser().parseFromString(await res.text(), 'text/html');
+            if (!doc.getElementById('formScheduleView')) {
+                throw new Error("couldn't read the As Published page. Reload this page to make sure you're still signed in.");
+            }
+            return doc;
+        }
+
+        // The page has the same pay period / area form as WMT shows on screen. Always ask for what
+        // the worksheet is showing, so WMT's own selection never ends up on something else.
+        async function getPublished(payPeriod, area) {
+            const field = (doc, name) => doc.querySelector(`#formScheduleView select[name="${name}"]`);
+            const matches = doc => field(doc, 'PayPeriodId')?.value === payPeriod && field(doc, 'AreaId')?.value === area;
+
+            let doc = await request(PUBLISHED_PAGE);
+            if (matches(doc)) return doc;
+            for (const [name, value, what] of [['PayPeriodId', payPeriod, 'pay period'], ['AreaId', area, 'area']]) {
+                if (![...(field(doc, name)?.options || [])].some(o => o.value === value)) {
+                    throw new Error(`WMT has no published schedule to show for this ${what}.`);
+                }
+            }
+            const form = doc.getElementById('formScheduleView');
+            doc = await request(form.getAttribute('action'), {
+                method: 'POST',
+                body: new URLSearchParams({
+                    PayPeriodId: payPeriod, AreaId: area,
+                    __RequestVerificationToken: form.querySelector('[name="__RequestVerificationToken"]')?.value || '',
+                }),
+            });
+            if (!matches(doc)) throw new Error('WMT returned a different pay period or area, so nothing was compared.');
+            return doc;
+        }
+
+        // ---- Reading it ----
+        // Where a published code puts someone in Scheduled Shifts. null = not there: day off, leave
+        // ("A<0600>"), detail ("D0700", "@D0730"), or a code this doesn't know.
+        //   "0600" CPC   "T0645" Dev   "C1430" Sup, as "(XY)"   "N2130OM" Sup, as "(XY-OM)"   "1500$" as "XY$"
+        function placeOf(initials, code, isSup) {
+            const m = code.match(/^([CT]?)([NSMX]?\d{4})(OM)?([$^!]?)$/);
+            if (!m) return null;
+            const [, role, shift, om, pay] = m;
+            const label = om ? `(${initials}-OM)` : role === 'C' ? `(${initials})` : initials;
+            return { shift, column: om || role === 'C' || isSup ? 1 : role === 'T' ? 3 : 2, text: label + pay };
+        }
+
+        // One day of the published grid: everyone's code, and the staffing counts
+        function readDay(doc, date) {
+            const rows = [...doc.querySelectorAll('#tblPayPeriodStatus tr')].filter(r => r.cells.length >= 15);
+            const column = rows.length ? [...rows[0].cells].findIndex(c => textOf(c).endsWith(date)) : -1;
+            if (column < 1) throw new Error(`${date} isn't on the published schedule.`);
+            const people = [], counts = {};
+            let group = 0;   // the grid lists people in groups, with the dates repeated in between
+            for (const row of rows) {
+                const first = textOf(row.cells[0]), code = textOf(row.cells[column]);
+                const count = first.toLowerCase().replace('-', ' ');
+                if (code.endsWith(date)) group++;
+                else if (/^\S+ - /.test(first)) people.push({ initials: first.split(' - ')[0], code, group });
+                else if (['day', 'mid day', 'swing', 'mid'].includes(count)) counts[count] ??= code || '0';
+            }
+            return { people, counts, publishedOn: textOf(doc.getElementById('lblPublishedDate')) };
+        }
+
+        // Initials as the worksheet shows them: "XY", "XY$" (OT), "(XY)", "(XY-OM)"
+        const bare = el => el.textContent.replace(/[\s\u00a0$^!()]/g, '').split('-')[0];
+
+        defineModule({
+            id: 'checkPublished',
+            name: 'Check As Published',
+            description: 'Worksheet View: a button under the staffing counts that compares the day you\'re viewing with the schedule as it was published. ' +
+                         'Published counts appear in parentheses, and anyone no longer on their published shift is added back there, crossed out.',
+            pages: [wmtPage('Views/WorksheetView')],
+            run(ctx) {
+                const table = document.getElementById('ScheduledShifts');
+                const counts = document.getElementById('tblTopGuidelines');
+                if (!table) return;
+
+                addStyle(`
+                    .wmtt-pub-bar { margin: 6px 0; text-align: right; }
+                    .wmtt-pub-bar button { cursor: pointer; padding: 3px 10px; font: 12px Arial, sans-serif; }
+                    .wmtt-pub-bar span { display: block; margin-top: 3px; font-size: 11px; color: #555; }
+                    .wmtt-pub-out { font-style: italic; text-decoration: line-through; color: #777; margin: 0 4px 0 2px; }
+                    .wmtt-pub-count { font-style: italic; color: #555; }
+                `);
+                const button = h('button', { type: 'button', onclick: () => (undo ? hide() : check()) }, 'Check As Published');
+                const status = h('span');
+                (counts || table)[counts ? 'after' : 'before'](h('div', { class: 'wmtt-pub-bar noprint' }, button, status));
+
+                let undo = null;      // list of functions that take the comparison off the page again
+                let published = null; // kept after the first check, so showing it again is instant
+
+                async function check() {
+                    button.disabled = true;
+                    button.textContent = 'Checking…';
+                    try {
+                        published = published || readDay(await getPublished(...selection()), viewedDate());
+                        undo = [];
+                        const changed = showShifts();
+                        showCounts();
+                        document.dispatchEvent(new Event('wmtt:shift-rows-changed'));
+                        status.textContent = `Published ${published.publishedOn.replace(/:\d{2} /, ' ')} · ` +
+                            (changed ? `${changed} no longer on their published shift` : 'everyone is on their published shift');
+                    } catch (err) {
+                        ctx.notice(err.message, { kind: 'warn' });
+                    } finally {
+                        button.disabled = false;
+                        button.textContent = undo ? 'Hide As Published' : 'Check As Published';
+                    }
+                }
+
+                function hide() {
+                    undo.forEach(f => f());
+                    undo = null;
+                    status.textContent = '';
+                    button.textContent = 'Check As Published';
+                    document.dispatchEvent(new Event('wmtt:shift-rows-changed'));
+                }
+
+                // What the worksheet is showing: pay period and area from its form, and the day from its title
+                function selection() {
+                    return ['PayPeriodId', 'AreaId'].map(name => {
+                        const field = document.querySelector(`#formWorksheetViewFilterDropDown select[name="${name}"]`);
+                        if (!field) throw new Error("couldn't tell which pay period and area this page is showing.");
+                        return field.value;
+                    });
+                }
+                function viewedDate() {
+                    const m = textOf(document.getElementById('lblSelectedDate')).match(/([A-Za-z]+) (\d{1,2}), (\d{4})/);
+                    const month = m ? MONTHS.indexOf(m[1].toLowerCase()) + 1 : 0;
+                    if (!month) throw new Error("couldn't tell which day this page is showing.");
+                    return `${String(month).padStart(2, '0')}/${m[2].padStart(2, '0')}/${m[3]}`;
+                }
+
+                // Adds people back to the shift they were published on; returns how many
+                function showShifts() {
+                    const rowOf = shift => [...table.rows].find(r => textOf(r.cells[0]) === shift);
+                    const now = new Map();   // initials -> where they are today
+                    const sups = new Set();
+                    for (const a of document.querySelectorAll('#ControllersOnRDO a[href*="empid"]')) now.set(bare(a), 'RDO');
+                    for (const row of document.querySelectorAll('#ControllersOnDetailShifts table tr')) {
+                        const a = row.querySelector('a');
+                        if (a) now.set(bare(a), `Detail ${textOf(row.cells[1])}`);
+                    }
+                    for (const a of table.querySelectorAll('a')) {
+                        const cell = a.closest('td');
+                        now.set(bare(a), textOf(cell.parentElement.cells[0]));
+                        if (cell.cellIndex === 1 && !a.textContent.includes('(')) sups.add(bare(a));
+                    }
+                    for (const row of document.querySelectorAll('#tblSupRequests tr')) sups.add(bare(row.cells[0]));
+
+                    // The published grid doesn't say who is a supervisor, but it lists them as a group of
+                    // their own: a group is the supervisors' if it holds a known one, or anyone with an OM code
+                    const supGroups = new Set(published.people
+                        .filter(p => sups.has(p.initials) || /\dOM/.test(p.code)).map(p => p.group));
+
+                    let changed = 0;
+                    for (const p of published.people) {
+                        const place = placeOf(p.initials, p.code, supGroups.has(p.group));
+                        if (!place || now.get(p.initials) === place.shift) continue;
+                        const row = rowOf(place.shift) || addRow(place.shift);
+                        const cell = row.cells[place.column];
+                        const mark = h('span', { class: 'wmtt-pub-out',
+                            title: `${p.initials} was published on ${p.code}. Now: ${now.get(p.initials) || 'not on a shift'}` }, place.text);
+                        (cell.querySelector('div') || cell).append(mark);
+                        undo.push(() => mark.remove());
+                        changed++;
+                    }
+                    return changed;
+                }
+
+                // A published shift nobody has now: add its row where WMT would list it (MIDs first, then by time)
+                function addRow(shift) {
+                    const midStart = store.get(settingKey('calendarExport', 'midStartHour'), MID_START_HOUR) ?? MID_START_HOUR;
+                    const order = text => {
+                        const m = text.match(/(\d{2})(\d{2})/);
+                        return m ? Number(m[1]) * 60 + Number(m[2]) - (Number(m[1]) >= midStart ? 1440 : 0) : -Infinity;
+                    };
+                    const row = h('tr', {}, [shift, '', '', ''].map(t => h('td', {}, h('div', { style: 'text-align:left;' }, t))));
+                    const next = [...table.rows].find(r => order(textOf(r.cells[0])) > order(shift));
+                    if (next) next.before(row); else table.rows[table.rows.length - 1].after(row);
+                    undo.push(() => row.remove());
+                    return row;
+                }
+
+                // Published count in parentheses before the current one: "(8) 7"
+                function showCounts() {
+                    if (!counts || counts.rows.length < 3) return;
+                    [...counts.rows[0].cells].forEach((heading, i) => {
+                        const count = published.counts[textOf(heading).toLowerCase()];
+                        const cells = [...counts.rows].map(r => r.cells[i]);
+                        const hidden = cells[0].style.display === 'none';   // unused Mid Day
+                        if (count === undefined || (count === '0' && !textOf(cells[2]))) return;
+                        const span = h('span', { class: 'wmtt-pub-count', title: 'As published' }, `(${count}) `);
+                        cells[2].prepend(span);
+                        undo.push(() => span.remove());
+                        if (hidden) {
+                            cells.forEach(c => (c.style.display = ''));
+                            undo.push(() => cells.forEach(c => (c.style.display = 'none')));
+                        }
+                    });
+                }
             },
         });
     }

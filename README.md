@@ -12,6 +12,7 @@ One userscript that adds features to WMT Scheduler. Each feature can be turned o
 | Hide menu buttons | Every page | Hides menu buttons you don't use (Help, Bidding, Settings, Reports and Logout by default) on phones, or on desktop too if you choose. The WMTTools button always stays. |
 | Highlight my initials | Worksheet View | Your initials in bold, and rows that include you shaded green. On your RDO the whole RDO table turns green, with your initials in white. |
 | Border around my shift | Worksheet View | A solid border around everyone working the same shift as you (day, swing or MID), and around your shift in the staffing counts at the top. |
+| Check As Published | Worksheet View | A button under the staffing counts that compares the day with the schedule as it was published. Published counts show in parentheses, and anyone no longer on their published shift is added back there, crossed out. |
 | Schedule View helper | Schedule View | Highlights your row, days off and leave, and who else is off on those days. Adds an "Off with me" summary. |
 | Favorite co-workers | Every page | Shows the initials of people you choose in their own color (red by default). |
 | Calendar export | My Schedule | Preview your pay period and download it as `.ics` (Google, Outlook, Apple) or `.csv`. Optional reminders, with a separate one for OT shifts. |
