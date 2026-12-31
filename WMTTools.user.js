@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WMTTools
 // @namespace    https://3datc.com
-// @version      2026.12.30.1
+// @version      2026.12.30.2
 // @description  Add-ons for WMT Scheduler: next payday, your initials highlighted, Schedule View days-off helper, calendar export (.ics / .csv), and optional auto sign-in.
 // @author       3dATC|BLAksky
 // @match        https://wmtscheduler.faa.gov/*
@@ -450,14 +450,16 @@
     defineModule({
         id: 'hideMidDay',
         name: 'Hide unused Mid Day',
-        description: 'Worksheet View: hides the Mid Day column in the staffing counts at the top when its guideline is 0.',
+        description: 'Worksheet View: hides the Mid Day column in the staffing counts at the top when its guideline is 0 and nobody is working it.',
         pages: [wmtPage('Views/WorksheetView')],
         run() {
-            // Rows: shift names, guideline (minimum), actual count
+            // Rows: shift names, guideline (minimum), actual count (blank when nobody is on it)
             const counts = document.getElementById('tblTopGuidelines');
             if (!counts || counts.rows.length < 2) return;
             const column = [...counts.rows[0].cells].findIndex(c => textOf(c).toLowerCase() === 'mid day');
-            if (column === -1 || textOf(counts.rows[1].cells[column]) !== '0') return;
+            if (column === -1) return;
+            const [, guideline, actual] = [...counts.rows].map(r => textOf(r.cells[column]));
+            if (guideline !== '0' || (actual && actual !== '0')) return;
             for (const row of counts.rows) row.cells[column].style.display = 'none';
         },
     });
