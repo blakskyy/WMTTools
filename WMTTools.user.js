@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WMTTools
 // @namespace    https://3datc.com
-// @version      2026.12.31
+// @version      2026.12.31.1
 // @description  Add-ons for WMT Scheduler: next payday, your initials highlighted, Schedule View days-off helper, calendar export (.ics / .csv), and optional auto sign-in.
 // @author       3dATC|BLAksky
 // @match        https://wmtscheduler.faa.gov/*
@@ -885,6 +885,10 @@
             description: 'Worksheet View: a button under the staffing counts that compares the day you\'re viewing with the schedule as it was published. ' +
                          'Published counts appear in parentheses, and anyone no longer on their published shift is added back there, crossed out.',
             pages: [wmtPage('Views/WorksheetView')],
+            settings: [
+                { key: 'auto', label: 'Check automatically', type: 'checkbox', default: false,
+                  help: 'Compares every time Worksheet View opens, without clicking the button.' },
+            ],
             run(ctx) {
                 const table = document.getElementById('ScheduledShifts');
                 const counts = document.getElementById('tblTopGuidelines');
@@ -897,14 +901,14 @@
                     .wmtt-pub-out { font-style: italic; text-decoration: line-through; color: #777; margin: 0 4px 0 2px; }
                     .wmtt-pub-count { font-style: italic; color: #555; }
                 `);
-                const button = h('button', { type: 'button', onclick: () => (undo ? hide() : check()) }, 'Check As Published');
+                const button = h('button', { type: 'button', onclick: () => (undo ? hide() : check(false)) }, 'Check As Published');
                 const status = h('span');
                 (counts || table)[counts ? 'after' : 'before'](h('div', { class: 'wmtt-pub-bar noprint' }, button, status));
 
                 let undo = null;      // list of functions that take the comparison off the page again
                 let published = null; // kept after the first check, so showing it again is instant
 
-                async function check() {
+                async function check(automatic) {
                     button.disabled = true;
                     button.textContent = 'Checking…';
                     try {
@@ -919,12 +923,16 @@
                             ? `${parts.join(', ').replace(/, ([^,]*)$/, ' and $1')} no longer on published shift`
                             : 'Everyone is on their published shift';
                     } catch (err) {
-                        ctx.notice(err.message, { kind: 'warn' });
+                        // No pop-up on every page load: an automatic check just says so under the button
+                        if (automatic) status.textContent = `Not checked: ${err.message}`;
+                        else ctx.notice(err.message, { kind: 'warn' });
                     } finally {
                         button.disabled = false;
                         button.textContent = undo ? 'Hide As Published' : 'Check As Published';
                     }
                 }
+
+                if (ctx.settings.auto) check(true);
 
                 function hide() {
                     undo.forEach(f => f());
